@@ -148,6 +148,12 @@ const Product = sequelize.define("Product", {
     defaultValue: null,
     comment: "可作为指定适用商品的优惠券模板标识；null 表示沿用全部折扣券默认配置",
   },
+  couponConfigVersion: {
+    type: DataTypes.INTEGER,
+    allowNull: false,
+    defaultValue: 0,
+    comment: "商品适用券配置版本；0/1 为新增折扣档位前的历史配置，2 起为显式配置",
+  },
   badge: {
     type: DataTypes.STRING(50),
     allowNull: true,
@@ -1261,6 +1267,12 @@ async function ensureOnlineSchema() {
     allowNull: true,
     defaultValue: null,
     comment: "可作为指定适用商品的优惠券模板标识；null 表示沿用全部折扣券默认配置",
+  });
+  await ensureColumn("Products", "couponConfigVersion", {
+    type: DataTypes.INTEGER,
+    allowNull: false,
+    defaultValue: 0,
+    comment: "商品适用券配置版本；0/1 为新增折扣档位前的历史配置，2 起为显式配置",
   });
   await ensureColumn("Products", "employeePrice", {
     type: DataTypes.INTEGER,

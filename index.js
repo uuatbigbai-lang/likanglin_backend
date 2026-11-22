@@ -283,6 +283,16 @@ const DEFAULT_EXPERIENCE_SCOPE_SPU_IDS = new Set(
     .filter(Boolean),
 );
 
+// 商品适用券配置版本：老数据（0/1）是在新增 9折~5折 多档折扣前保存的，其中只记录了当时的档位，
+// 升级后会让商品在新增档位下“消失”（生成券时选不到商品）。因此老配置按“整组折扣档位”继承，
+// 管理员用新版后台重新保存后写入当前版本，之后以显式配置为准。
+const COUPON_CONFIG_VERSION = 2;
+
+const isLegacyCouponConfig = (product = {}) => {
+  const version = Number(product.couponConfigVersion || 0);
+  return !Number.isFinite(version) || version < COUPON_CONFIG_VERSION;
+};
+
 const normalizeCouponTemplateTypes = (templateTypes, { useDefaultWhenMissing = false } = {}) => {
   if (!Array.isArray(templateTypes)) {
     return useDefaultWhenMissing ? [...CONFIGURABLE_PRODUCT_COUPON_TEMPLATE_TYPES] : null;
@@ -292,10 +302,22 @@ const normalizeCouponTemplateTypes = (templateTypes, { useDefaultWhenMissing = f
     .filter((item) => CONFIGURABLE_PRODUCT_COUPON_TEMPLATE_TYPES.includes(item))));
 };
 
+// 老配置里只要勾选了任意一个折扣档位，就视为参与全部折扣档位（新增档位随之生效）。
+const inheritDiscountTemplateTypes = (configuredTemplateTypes = [], product = {}) => {
+  if (!isLegacyCouponConfig(product)) return configuredTemplateTypes;
+  const hasAnyDiscountType = configuredTemplateTypes.some((type) => SCOPED_DISCOUNT_TEMPLATE_TYPES.includes(type));
+  if (!hasAnyDiscountType) return configuredTemplateTypes;
+  return Array.from(new Set([...configuredTemplateTypes, ...SCOPED_DISCOUNT_TEMPLATE_TYPES]));
+};
+
 const isProductEnabledForCouponTemplate = (product = {}, templateType = '') => {
   const configuredTemplateTypes = normalizeCouponTemplateTypes(product.couponTemplateTypes);
   const normalizedTemplateType = String(templateType || '').trim();
-  if (configuredTemplateTypes !== null) return configuredTemplateTypes.includes(normalizedTemplateType);
+  if (configuredTemplateTypes !== null) {
+    if (configuredTemplateTypes.includes(normalizedTemplateType)) return true;
+    if (!SCOPED_DISCOUNT_TEMPLATE_TYPES.includes(normalizedTemplateType)) return false;
+    return inheritDiscountTemplateTypes(configuredTemplateTypes, product).includes(normalizedTemplateType);
+  }
   if (normalizedTemplateType === EXPERIENCE_TEMPLATE_TYPE) {
     return DEFAULT_EXPERIENCE_SCOPE_SPU_IDS.has(String(product.spuId || '').trim());
   }
@@ -304,7 +326,9 @@ const isProductEnabledForCouponTemplate = (product = {}, templateType = '') => {
 
 const getEffectiveProductCouponTemplateTypes = (product = {}) => {
   const configuredTemplateTypes = normalizeCouponTemplateTypes(product.couponTemplateTypes);
-  if (configuredTemplateTypes !== null) return configuredTemplateTypes;
+  if (configuredTemplateTypes !== null) {
+    return inheritDiscountTemplateTypes(configuredTemplateTypes, product);
+  }
   const templateTypes = [...SCOPED_DISCOUNT_TEMPLATE_TYPES];
   if (DEFAULT_EXPERIENCE_SCOPE_SPU_IDS.has(String(product.spuId || '').trim())) {
     templateTypes.push(EXPERIENCE_TEMPLATE_TYPE);
@@ -2862,7 +2886,7 @@ app.post('/api/coupon/admin/create', async (req, res) => {
     }
     if (template.templateType === EXPERIENCE_TEMPLATE_TYPE) {
       const products = await Product.findAll({
-        attributes: ['spuId', 'title', 'couponTemplateTypes'],
+        attributes: ['spuId', 'title', 'couponTemplateTypes', 'couponConfigVersion'],
       });
       const enabledFlags = await Promise.all(products.map((item) => (
         isProductEnabledForCouponTemplateFromRelations(item, template.templateType)
@@ -3231,7 +3255,7 @@ app.get('/api/admin/coupon-product-eligibility', adminAuth, async (req, res) => 
   try {
     const products = await Product.findAll({
       order: [['sort', 'DESC'], ['createdAt', 'DESC']],
-      attributes: ['spuId', 'title', 'status', 'couponTemplateTypes'],
+      attributes: ['spuId', 'title', 'status', 'couponTemplateTypes', 'couponConfigVersion'],
     });
     const couponTypes = DEFAULT_COUPON_TEMPLATES
       .filter((item) => CONFIGURABLE_PRODUCT_COUPON_TEMPLATE_TYPES.includes(item.templateType))
@@ -3253,19 +3277,21 @@ app.get('/api/admin/coupon-product-eligibility', adminAuth, async (req, res) => 
           const couponRelations = couponTypes
             .map((couponType) => relationMap.get(`${item.spuId}::${couponType.templateType}`))
             .filter(Boolean);
+          const relationTypes = couponRelations.map((relation) => relation.couponTemplateType);
+          // 关系表优先；老配置同样按折扣档位继承，保证后台勾选状态与小程序可选商品一致。
+          const couponTemplateTypes = relationTypes.length
+            ? inheritDiscountTemplateTypes(relationTypes, item)
+            : legacyTypes;
+          const relationTypeMap = new Map(couponRelations.map((relation) => [relation.couponTemplateType, relation]));
           return {
             spuId: item.spuId,
             title: item.title,
             status: item.status,
-            couponTemplateTypes: couponRelations.length
-              ? couponRelations.map((relation) => relation.couponTemplateType)
-              : legacyTypes,
-            couponRelations: couponRelations.length
-              ? couponRelations.map((relation) => ({
-                templateType: relation.couponTemplateType,
-                freeShippingMinQuantity: Number(relation.freeShippingMinQuantity || 0),
-              }))
-              : legacyTypes.map((templateType) => ({ templateType, freeShippingMinQuantity: 0 })),
+            couponTemplateTypes,
+            couponRelations: couponTemplateTypes.map((templateType) => ({
+              templateType,
+              freeShippingMinQuantity: Number(relationTypeMap.get(templateType)?.freeShippingMinQuantity || 0),
+            })),
           };
         }),
       },
@@ -3305,6 +3331,8 @@ app.post('/api/admin/coupon-product-eligibility', adminAuth, async (req, res) =>
     await Product.sequelize.transaction(async (transaction) => {
       await Promise.all(existingProducts.map((product) => product.update({
         couponTemplateTypes: configurationMap.get(product.spuId).couponTemplateTypes,
+        // 从一开始就写入显式版本：老数据保存在新增折扣档位之前，不能按历史配置继承。
+        couponConfigVersion: COUPON_CONFIG_VERSION,
       }, { transaction })));
       await CouponProductRelation.destroy({ where: { spuId: { [Op.in]: spuIds } }, transaction });
       const relations = entries.flatMap((item) => item.couponRelations.map((relation) => ({
@@ -4435,6 +4463,7 @@ app.get('/api/products', async (req, res) => {
         'usePicture',
         'pictureSpuId',
         'couponTemplateTypes',
+        'couponConfigVersion',
       ],
     };
     if (isForAudit) findOptions.limit = 2;
