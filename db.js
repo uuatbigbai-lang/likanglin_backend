@@ -816,10 +816,10 @@ const CouponTemplate = sequelize.define("CouponTemplate", {
     comment: "规则类型 discount/amount/buy_x_get_y",
   },
   value: {
-    type: DataTypes.INTEGER,
+    type: DataTypes.DECIMAL(10, 1),
     allowNull: false,
     defaultValue: 0,
-    comment: "折扣值/减免金额/赠送件数，折扣券如9表示9折",
+    comment: "折扣值/减免金额/赠送件数，折扣券如8.5表示8.5折",
   },
   thresholdAmount: {
     type: DataTypes.INTEGER,
@@ -1455,6 +1455,23 @@ async function ensureOnlineSchema() {
     defaultValue: null,
     comment: "订阅消息推送数据：{ reportName, checkNo, subjectName, tip, generateTime }",
   });
+
+  // 折扣券支持小数折扣（8.5折/7.5折等），把 CouponTemplates.value 从整数升级为支持一位小数。
+  await ensureCouponTemplateDecimalValue();
+}
+
+// 幂等地把优惠券模板的 value 列改为 DECIMAL，以支持 8.5/7.5/6.5/5.5 折等小数折扣。
+async function ensureCouponTemplateDecimalValue() {
+  const queryInterface = sequelize.getQueryInterface();
+  const table = await queryInterface.describeTable("CouponTemplates");
+  if (!table.value) return;
+  const currentType = String(table.value.type || "").toUpperCase();
+  if (currentType.includes("DECIMAL") || currentType.includes("FLOAT") || currentType.includes("DOUBLE")) return;
+  await queryInterface.changeColumn("CouponTemplates", "value", {
+    type: DataTypes.DECIMAL(10, 1),
+    allowNull: false,
+    defaultValue: 0,
+  });
 }
 
 // 将曾经分别存放在客户绑定、销售档案和客户管理中的备注收敛到用户本身。
@@ -1498,7 +1515,7 @@ async function migrateLegacyCouponProductRelations() {
   if (rows.length) await CouponProductRelation.bulkCreate(rows, { ignoreDuplicates: true });
 }
 
-// 新增商品：肠道菌群移植（FMT）意向金。
+// 商品：肠道菌群移植（FMT）意向金（已下架，status=0 / isPutOnSale=0，用户不可见）。
 // 图片只有封面（banner1.png）与详情（detail1.png）两张，未配置独立缩略图/SKU 图，
 // 因此 useThumb/usePicture 均为 false，缩略图与 SKU 图会回退到封面。
 // couponTemplateTypes 置为空数组，表示不参与折扣券。
@@ -1517,7 +1534,8 @@ const FMT_INTENT_PRODUCT = {
   maxSalePrice: 200000,
   soldNum: 0,
   spuStockQuantity: 99999,
-  isPutOnSale: 1,
+  status: 0,
+  isPutOnSale: 0,
   specList: [],
   skuList: [
     {
@@ -1541,6 +1559,15 @@ async function ensureFmtIntentProduct() {
   });
 }
 
+// 下架「肠道菌群移植（FMT）意向金」：保留商品物料，仅对用户隐藏（status=0 下架）。
+// 幂等，每次启动都会确保该商品处于下架状态，避免 findOrCreate 无法更新已存在记录。
+async function takeFmtIntentProductOffSale() {
+  return Product.update(
+    { status: 0, isPutOnSale: 0 },
+    { where: { spuId: FMT_INTENT_PRODUCT.spuId } }
+  );
+}
+
 // 数据库初始化方法
 async function init() {
   for (const model of syncModels) {
@@ -1553,6 +1580,7 @@ async function init() {
   await migrateLegacyUserRemarkNames();
   await migrateLegacyCouponProductRelations();
   await ensureFmtIntentProduct();
+  await takeFmtIntentProductOffSale();
 }
 
 // 导出初始化方法和模型

@@ -132,6 +132,26 @@ const EMPLOYEE_COUPON_FREIGHT_FEE = 1500;
 
 const DEFAULT_COUPON_TEMPLATES = [
   {
+    templateType: 'nine',
+    title: '9折券',
+    ruleType: 'discount',
+    value: 9,
+    thresholdAmount: 0,
+    minQuantity: 0,
+    desc: '订单商品金额可享9折优惠',
+    sort: 90,
+  },
+  {
+    templateType: 'eight_half',
+    title: '8.5折券',
+    ruleType: 'discount',
+    value: 8.5,
+    thresholdAmount: 0,
+    minQuantity: 0,
+    desc: '订单商品金额可享8.5折优惠',
+    sort: 85,
+  },
+  {
     templateType: 'eight',
     title: '8折券',
     ruleType: 'discount',
@@ -139,7 +159,17 @@ const DEFAULT_COUPON_TEMPLATES = [
     thresholdAmount: 0,
     minQuantity: 0,
     desc: '订单商品金额可享8折优惠',
-    sort: 50,
+    sort: 80,
+  },
+  {
+    templateType: 'seven_half',
+    title: '7.5折券',
+    ruleType: 'discount',
+    value: 7.5,
+    thresholdAmount: 0,
+    minQuantity: 0,
+    desc: '订单商品金额可享7.5折优惠',
+    sort: 75,
   },
   {
     templateType: 'seven',
@@ -149,7 +179,37 @@ const DEFAULT_COUPON_TEMPLATES = [
     thresholdAmount: 0,
     minQuantity: 0,
     desc: '订单商品金额可享7折优惠',
-    sort: 40,
+    sort: 70,
+  },
+  {
+    templateType: 'six_half',
+    title: '6.5折券',
+    ruleType: 'discount',
+    value: 6.5,
+    thresholdAmount: 0,
+    minQuantity: 0,
+    desc: '订单商品金额可享6.5折优惠',
+    sort: 65,
+  },
+  {
+    templateType: 'six',
+    title: '6折券',
+    ruleType: 'discount',
+    value: 6,
+    thresholdAmount: 0,
+    minQuantity: 0,
+    desc: '订单商品金额可享6折优惠',
+    sort: 60,
+  },
+  {
+    templateType: 'five_half',
+    title: '5.5折券',
+    ruleType: 'discount',
+    value: 5.5,
+    thresholdAmount: 0,
+    minQuantity: 0,
+    desc: '订单商品金额可享5.5折优惠',
+    sort: 55,
   },
   {
     templateType: 'five',
@@ -159,7 +219,7 @@ const DEFAULT_COUPON_TEMPLATES = [
     thresholdAmount: 0,
     minQuantity: 0,
     desc: '订单商品金额可享5折优惠',
-    sort: 30,
+    sort: 50,
   },
   {
     templateType: 'buy2get1',
@@ -189,7 +249,7 @@ const DEFAULT_COUPON_TEMPLATES = [
     thresholdAmount: 0,
     minQuantity: 0,
     desc: '肠道与阴道菌群检测均采用16S rRNA测序技术。适用产品：第三代16S肠道检测（沃本）380元、第二代16S阴道检测（科茵）380元、第二代16S肠道检测（科茵）280元，均包邮。',
-    sort: 60,
+    sort: 100,
     meta: {
       experienceShared: true,
       experiencePriceBySpuId: {
@@ -1650,6 +1710,9 @@ const sendReportNotify = async ({ openid, pageKey = '', pushData = {} }) => {
   if (!openid) return { errcode: -1, errmsg: '缺少 openid' };
   const accessToken = await getWechatAccessToken();
   if (!accessToken) return { errcode: -1, errmsg: '缺少微信小程序 AppID/AppSecret 配置' };
+  // 跳转页面：优先用显式配置的 page，否则按 pageKey 拼默认内容详情页；都为空则不跳转。
+  const jumpPage = String(pushData.page || '').trim()
+    || (pageKey ? `packages/content/detail/index?pageKey=${encodeURIComponent(pageKey)}` : '');
   const data = {
     thing16: { value: String(pushData.reportName || '').slice(0, 20) },
     character_string8: { value: String(pushData.checkNo || '').slice(0, 32) },
@@ -1663,7 +1726,7 @@ const sendReportNotify = async ({ openid, pageKey = '', pushData = {} }) => {
     data: {
       touser: openid,
       template_id: REPORT_NOTIFY_TEMPLATE_ID,
-      page: pageKey ? `packages/content/detail/index?pageKey=${encodeURIComponent(pageKey)}` : '',
+      page: jumpPage,
       data,
     },
   });
@@ -4150,6 +4213,7 @@ app.post('/api/content/page/:pageKey', adminAuth, async (req, res) => {
           subjectName: String(push.subjectName || '').trim(),
           tip: String(push.tip || '').trim(),
           generateTime: String(push.generateTime || '').trim(),
+          page: String(push.page || '').trim(),
         }
       : null;
 
@@ -4235,6 +4299,7 @@ app.post('/api/subscribe/send', adminAuth, async (req, res) => {
       subjectName: String(push.subjectName || '').trim(),
       tip: String(push.tip || '').trim(),
       generateTime: String(push.generateTime || '').trim(),
+      page: String(push.page || '').trim(),
     };
 
     const results = [];

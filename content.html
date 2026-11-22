@@ -56,7 +56,7 @@
         <div><label>报告标题</label><input id="title" placeholder="如 肠道微生态检测报告"></div>
       </div>
       <div class="grid-2" style="margin-top:14px;">
-        <div><label>目标用户 openid <span class="req">*</span></label><input id="openid" list="customerList" placeholder="从客户列表选择，或手动粘贴 openid"><datalist id="customerList"></datalist></div>
+        <div><label>目标用户 openid（选填）</label><input id="openid" list="customerList" placeholder="单发时使用；批量推送时勾选下方订阅用户即可，无需填写"><datalist id="customerList"></datalist></div>
         <div><label>关联订单号</label><input id="orderNo" placeholder="可选"></div>
       </div>
     </section>
@@ -81,6 +81,10 @@
       <div class="grid-2" style="margin-top:14px;">
         <div><label>温馨提示</label><input id="tip" placeholder="thing11"></div>
         <div><label>生成时间（留空则用当前时间）</label><input id="generateTime" placeholder="如 2026年10月24日 12:00"></div>
+      </div>
+      <div style="margin-top:14px;">
+        <label>跳转页面（选填）</label>
+        <input id="jumpPage" placeholder="用户点击消息后打开的小程序页面路径，留空默认 packages/content/detail/index?pageKey=报告标识">
       </div>
     </section>
 
@@ -221,6 +225,7 @@
         subjectName: $('subjectName').value.trim(),
         tip: $('tip').value.trim(),
         generateTime: $('generateTime').value.trim(),
+        page: $('jumpPage').value.trim(),
       };
     }
 
@@ -295,16 +300,22 @@
       $('subjectName').value = push.subjectName || '';
       $('tip').value = push.tip || '';
       $('generateTime').value = push.generateTime || '';
+      $('jumpPage').value = push.page || '';
       fillBlocks(blocks || []);
       notice('已加载，修改后可重新保存推送');
     }
 
     async function saveAndPush() {
       const pageKey = $('pageKey').value.trim();
-      const openid = $('openid').value.trim();
       if (!pageKey) return notice('请填写报告标识 pageKey', true);
       if (!/^[a-zA-Z][a-zA-Z0-9_-]{1,63}$/.test(pageKey)) return notice('pageKey 需字母开头，仅含字母/数字/_-', true);
-      if (!openid) return notice('请填写目标用户 openid', true);
+      let openid = $('openid').value.trim();
+      if (!openid) {
+        const selected = selectedSubscriberOpenids();
+        if (selected.length === 1) openid = selected[0];
+        else if (selected.length > 1) return notice('「保存并推送」针对单个用户；已勾选多个，请改用「批量推送所选」，或只勾选一个', true);
+      }
+      if (!openid) return notice('请选择目标用户：勾选订阅用户或填写 openid', true);
       const blocks = collectBlocks();
       if (!blocks.length) return notice('请至少添加一个内容块', true);
 
