@@ -336,6 +336,27 @@ const getEffectiveProductCouponTemplateTypes = (product = {}) => {
   return templateTypes;
 };
 
+// 渠道代理可发优惠券的档位下限：折扣券按折数 value（9/8.5/…/5）比较，value 越大折扣越少。
+const getDiscountValueByTemplateType = (templateType = '') => {
+  const normalized = String(templateType || '').trim();
+  const template = DEFAULT_COUPON_TEMPLATES.find((item) => item.templateType === normalized);
+  if (!template || template.ruleType !== 'discount') return null;
+  return Number(template.value);
+};
+
+const getSalesMinCouponDiscountValue = (salesProfile = null) => {
+  const value = Number(salesProfile?.minCouponDiscountValue);
+  return Number.isFinite(value) && value > 0 ? value : null;
+};
+
+const checkCouponTemplateAllowedForSales = (templateType = '', salesProfile = null) => {
+  const minValue = getSalesMinCouponDiscountValue(salesProfile);
+  if (minValue == null) return { allowed: true };
+  const discountValue = getDiscountValueByTemplateType(templateType);
+  if (discountValue == null) return { allowed: true, skipDiscountCheck: true };
+  return { allowed: discountValue >= minValue, minValue, discountValue };
+};
+
 const getCouponProductRelationMap = async (couponTemplateType, spuIds = []) => {
   const normalizedType = String(couponTemplateType || '').trim();
   const normalizedSpuIds = Array.from(new Set(spuIds.map((item) => String(item || '').trim()).filter(Boolean)));
@@ -633,6 +654,21 @@ const buildSpecsText = (specInfo = []) => (
     : ''
 );
 
+// 每个 SKU 给供应商的结算价（分/件）与渠道代理佣金率（0~1），存于 Product.skuList 的 JSON 里。
+// 下单时快照进订单 goodsList，供后台销售金额明细与导出使用。
+const getSkuSupplierConfig = (product = {}, skuId = '') => {
+  const normalizedSkuId = String(skuId || '').trim();
+  const skuList = Array.isArray(product.skuList) ? product.skuList : [];
+  const sku = skuList.find((item) => String(item?.skuId || '').trim() === normalizedSkuId)
+    || (skuList.length === 1 && !normalizedSkuId ? skuList[0] : null);
+  if (!sku) return { supplierPrice: null, commissionRate: null };
+  const supplierPrice = Number(sku.supplierPrice) > 0 ? Math.round(Number(sku.supplierPrice)) : null;
+  const commissionRate = Number(sku.commissionRate) >= 0 && Number(sku.commissionRate) <= 1
+    ? Number(sku.commissionRate)
+    : null;
+  return { supplierPrice, commissionRate };
+};
+
 const buildPricedGoodsList = async (goodsList = []) => {
   const spuIds = Array.from(new Set(goodsList.map((item) => String(item.spuId || '').trim()).filter(Boolean)));
   const products = spuIds.length
@@ -649,7 +685,8 @@ const buildPricedGoodsList = async (goodsList = []) => {
       || Math.max(Number(item.price || item.settlePrice || item.actualPrice || 0), 0);
     const employeePrice = getProductEmployeePrice(product);
     const employeeMonthlyUsageLimit = getProductEmployeeMonthlyUsageLimit(product);
-    return {
+    const supplierConfig = getSkuSupplierConfig(product, skuId);
+    const line = {
       storeId: item.storeId || '1',
       storeName: item.storeName || '蓝点荟旗舰店',
       spuId,
@@ -664,12 +701,29 @@ const buildPricedGoodsList = async (goodsList = []) => {
       actualPrice: price,
       employeePrice,
       employeeMonthlyUsageLimit,
+      supplierPrice: supplierConfig.supplierPrice,
+      commissionRate: supplierConfig.commissionRate,
       specs: item.specs || buildSpecsText(item.specInfo || []),
       specInfo: Array.isArray(item.specInfo) ? item.specInfo : [],
       skuSpecLst: Array.isArray(item.specInfo) ? item.specInfo : [],
       tagPrice: null,
       tagText: null,
     };
+    // 逐 SKU 用券：保留前端传入的按行券编号，流入定价后的商品列表。
+    if (item.couponNo) {
+      line.couponNo = String(item.couponNo).trim();
+    }
+    return line;
+  });
+};
+
+// C 端返回的 goodsList 需剥离供应商结算价/佣金率等后台结算敏感字段。
+const sanitizeGoodsListForClient = (goodsList = []) => {
+  if (!Array.isArray(goodsList)) return goodsList;
+  return goodsList.map((goods) => {
+    if (!goods || typeof goods !== 'object') return goods;
+    const { supplierPrice, commissionRate, ...rest } = goods;
+    return rest;
   });
 };
 
@@ -794,6 +848,35 @@ const calculateCouponDiscount = (coupon, goodsList = [], totalAmount = 0) => {
   }
   if (template.ruleType === 'experience_price') {
     return calculateExperiencePriceDiscount(template, eligibleGoodsList);
+  }
+  return 0;
+};
+
+// 逐 SKU 用券：计算某张优惠券对单个商品行的抵扣金额（分）。
+// 支持 discount（按行金额打折）、employee_price、experience_price；
+// amount / buy_x_get_y 属于跨行规则，无法拆分到单个 SKU，因此返回 0。
+const calculateCouponDiscountForLine = (coupon, goodsLine = {}) => {
+  if (!coupon || coupon.status !== 'claimed') return 0;
+  const template = getCouponTemplateSnapshot(coupon);
+  const lineAmount = Math.max(Number(goodsLine.quantity || goodsLine.buyQuantity || 1), 0)
+    * Math.max(Number(goodsLine.price || goodsLine.settlePrice || goodsLine.actualPrice || 0), 0);
+  if (lineAmount <= 0) return 0;
+
+  if (template.ruleType === 'discount') {
+    if (template.value <= 0 || template.value >= 10) return 0;
+    // 该行商品必须在优惠券适用范围内
+    if (!getEligibleGoodsForCoupon(template, [goodsLine]).length) return 0;
+    return Math.floor(lineAmount * (10 - template.value) / 10);
+  }
+  if (template.ruleType === 'employee_price') {
+    const quantity = Math.max(Number(goodsLine.quantity || goodsLine.buyQuantity || 1), 0);
+    const salePrice = Math.max(Number(goodsLine.price || goodsLine.settlePrice || goodsLine.actualPrice || 0), 0);
+    const employeePrice = Math.max(Number(goodsLine.employeePrice || 0), 0);
+    if (!employeePrice || employeePrice >= salePrice) return 0;
+    return (salePrice - employeePrice) * quantity;
+  }
+  if (template.ruleType === 'experience_price') {
+    return calculateExperiencePriceDiscount(template, [goodsLine]);
   }
   return 0;
 };
@@ -1021,6 +1104,7 @@ const formatSalesProfile = (profile, stats = {}) => {
     salesName: getSalesDisplayName(data),
     userNickName: data.userNickName || '',
     remark: data.remark || '',
+    minCouponDiscountValue: getSalesMinCouponDiscountValue(data),
     orderCount: Number(stats.orderCount || 0),
     soldQuantity: Number(stats.soldQuantity || 0),
     totalSalesAmount: Number(stats.totalSalesAmount || 0),
@@ -1105,6 +1189,128 @@ const mergeBindingStatsIntoSalesStatsMap = (statsMap, bindings = []) => {
     map.set(salesOpenid, current);
   });
   return map;
+};
+
+// 按 SKU 聚合订单商品明细（含供应商结算价、渠道佣金），供「卖出货数」点击钻取与按月导出使用。
+// 金额单位：分。supplierPrice/commissionRate 来自下单时的快照（goodsList 内嵌字段）。
+const buildSkuBreakdown = (orders = []) => {
+  const skuTotals = new Map();
+  const monthMap = new Map();
+  const skuMeta = new Map();
+
+  const getMonth = (value) => {
+    if (!value) return '';
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return '';
+    const m = d.getMonth() + 1;
+    return `${d.getFullYear()}-${String(m).padStart(2, '0')}`;
+  };
+  const newAgg = () => ({ quantity: 0, saleAmount: 0, supplierAmount: 0, commissionAmount: 0 });
+  const addTo = (agg, quantity, saleAmount, supplierAmount, commissionAmount) => {
+    agg.quantity += quantity;
+    agg.saleAmount += saleAmount;
+    agg.supplierAmount += supplierAmount;
+    agg.commissionAmount += commissionAmount;
+  };
+
+  orders.forEach((order) => {
+    const data = typeof order?.toJSON === 'function' ? order.toJSON() : order;
+    const goodsList = Array.isArray(data.goodsList) ? data.goodsList : [];
+    if (!goodsList.length) return;
+    const month = getMonth(data.paidAt || data.createdAt);
+    goodsList.forEach((goods) => {
+      const skuId = String(goods.skuId || '').trim();
+      const spuId = String(goods.spuId || '').trim();
+      const key = skuId || `${spuId || 'unknown'}::unknown`;
+      const quantity = Math.max(Number(goods.quantity || goods.buyQuantity || 1), 0);
+      const unitPrice = Math.max(Number(goods.price || goods.actualPrice || goods.settlePrice || 0), 0);
+      const saleAmount = unitPrice * quantity;
+      const supplierPrice = Number(goods.supplierPrice) > 0 ? Number(goods.supplierPrice) : 0;
+      const commissionRate = Number(goods.commissionRate) >= 0 && Number(goods.commissionRate) <= 1
+        ? Number(goods.commissionRate) : 0;
+      const supplierAmount = supplierPrice * quantity;
+      const commissionAmount = Math.round(saleAmount * commissionRate);
+
+      if (!skuMeta.has(key)) {
+        skuMeta.set(key, {
+          spuId,
+          skuId,
+          goodsName: String(goods.goodsName || goods.title || '').trim(),
+        });
+      }
+      const total = skuTotals.get(key) || newAgg();
+      addTo(total, quantity, saleAmount, supplierAmount, commissionAmount);
+      skuTotals.set(key, total);
+
+      if (month) {
+        const perMonth = monthMap.get(month) || new Map();
+        const m = perMonth.get(key) || newAgg();
+        addTo(m, quantity, saleAmount, supplierAmount, commissionAmount);
+        perMonth.set(key, m);
+        monthMap.set(month, perMonth);
+      }
+    });
+  });
+
+  const toItem = (key, agg) => ({ ...(skuMeta.get(key) || {}), key, ...agg });
+  const items = Array.from(skuTotals.entries())
+    .map(([key, agg]) => toItem(key, agg))
+    .sort((a, b) => b.saleAmount - a.saleAmount);
+  const byMonth = Array.from(monthMap.entries())
+    .map(([month, perMonth]) => ({
+      month,
+      items: Array.from(perMonth.entries())
+        .map(([key, agg]) => toItem(key, agg))
+        .sort((a, b) => b.saleAmount - a.saleAmount),
+    }))
+    .sort((a, b) => String(a.month).localeCompare(String(b.month)));
+  const summary = items.reduce((acc, item) => ({
+    quantity: acc.quantity + item.quantity,
+    saleAmount: acc.saleAmount + item.saleAmount,
+    supplierAmount: acc.supplierAmount + item.supplierAmount,
+    commissionAmount: acc.commissionAmount + item.commissionAmount,
+  }), { quantity: 0, saleAmount: 0, supplierAmount: 0, commissionAmount: 0 });
+
+  return { items, byMonth, summary };
+};
+
+const buildSkuBreakdownCsv = (breakdown = {}) => {
+  const yuan = (fen) => ((Number(fen) || 0) / 100).toFixed(2);
+  const header = ['月份', 'SPU', 'SKU', '商品名', '数量', '实收金额(元)', '供应商结算(元)', '佣金(元)'];
+  const rows = [header];
+  const append = (month, item) => rows.push([
+    month,
+    item.spuId || '',
+    item.skuId || '',
+    item.goodsName || '',
+    String(item.quantity || 0),
+    yuan(item.saleAmount),
+    yuan(item.supplierAmount),
+    yuan(item.commissionAmount),
+  ]);
+  if ((breakdown.byMonth || []).length) {
+    breakdown.byMonth.forEach((group) => group.items.forEach((item) => append(group.month, item)));
+  } else {
+    breakdown.items.forEach((item) => append('', item));
+  }
+  const escape = (cell) => `"${String(cell).replace(/"/g, '""')}"`;
+  return `﻿${rows.map((row) => row.map(escape).join(',')).join('\r\n')}`;
+};
+
+const sendSkuBreakdownCsv = (res, filename, breakdown) => {
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.send(buildSkuBreakdownCsv(breakdown));
+};
+
+const querySkuBreakdownOrders = async ({ salesOpenid = '', inviteScene = '' } = {}) => {
+  const where = { orderStatus: { [Op.in]: [10, 40, 50, ORDER_STATUS_RETURNING] } };
+  if (salesOpenid) where.salesOpenid = salesOpenid;
+  if (inviteScene) where.inviteScene = inviteScene;
+  return Order.findAll({
+    attributes: ['salesOpenid', 'inviteScene', 'paymentAmount', 'totalAmount', 'goodsList', 'paidAt', 'createdAt'],
+    where,
+  });
 };
 
 const buildCurrentBindingMap = (bindings = [], bindingRecords = []) => {
@@ -1294,7 +1500,11 @@ const getBoundInviteSceneForUser = async (userOpenid) => {
   return String(binding?.scene || '').trim();
 };
 
-const bindInviteSceneForUser = async ({ userOpenid, scene }) => {
+// 绑定策略开关：默认「仅新用户扫码才绑定」（已绑定用户扫新码不再被换绑），
+// 可通过环境变量 BIND_ONLY_NEW_USERS=false 恢复旧的「允许换绑」行为。
+const bindOnlyNewUsers = () => String(process.env.BIND_ONLY_NEW_USERS || 'true').trim().toLowerCase() !== 'false';
+
+const bindInviteSceneForUser = async ({ userOpenid, scene, allowRebind = false }) => {
   const normalizedUserOpenid = String(userOpenid || '').trim();
   const normalizedScene = String(scene || '').trim();
   if (!normalizedUserOpenid || normalizedUserOpenid === 'local_dev_user') {
@@ -1302,6 +1512,12 @@ const bindInviteSceneForUser = async ({ userOpenid, scene }) => {
   }
   const inviteScene = await InviteScene.findOne({ where: { scene: normalizedScene } });
   if (!inviteScene) return { bound: false, reason: 'invalid-scene' };
+
+  const existing = await UserInviteSceneBinding.findOne({ where: { userOpenid: normalizedUserOpenid } });
+  if (!allowRebind && existing && String(existing.scene || '').trim()) {
+    const alreadySame = String(existing.scene || '').trim() === normalizedScene;
+    return { bound: false, reason: alreadySame ? 'already-bound-same' : 'already-bound', scene: existing.scene };
+  }
 
   const now = new Date();
   await UserInviteSceneBinding.upsert({ userOpenid: normalizedUserOpenid, scene: normalizedScene, boundAt: now });
@@ -1325,6 +1541,7 @@ const bindSalesForUser = async ({
   sourcePage = '',
   sourcePath = '',
   sourceSpuId = '',
+  allowRebind = false,
 }) => {
   const normalizedUserOpenid = String(userOpenid || '').trim();
   const normalizedSalesOpenid = String(salesOpenid || '').trim();
@@ -1344,6 +1561,16 @@ const bindSalesForUser = async ({
   const now = new Date();
   const existing = await UserSalesBinding.findOne({ where: { userOpenid: normalizedUserOpenid } });
   const previousInfo = existing ? formatUserSalesBinding(existing) : null;
+  // 「仅新用户扫码才绑定」：已绑定过销售的用户扫新码不再被换绑（后台换绑走 allowRebind=true）。
+  if (!allowRebind && existing && String(existing.salesOpenid || '').trim()) {
+    const alreadySame = String(existing.salesOpenid || '').trim() === normalizedSalesOpenid;
+    return {
+      bound: false,
+      reason: alreadySame ? 'already-bound-same' : 'already-bound',
+      salesOpenid: existing.salesOpenid,
+      salesName: existing.salesNameSnapshot || '',
+    };
+  }
   await UserSalesBinding.upsert({
     userOpenid: normalizedUserOpenid,
     salesOpenid: normalizedSalesOpenid,
@@ -1580,8 +1807,8 @@ const formatOrderForMiniProgram = (order, afterSales = []) => {
         actualPrice: price,
         buyQuantity: Number(goods.quantity || goods.buyQuantity || 1),
         itemTotalAmount: String(Number(price) * Number(goods.quantity || goods.buyQuantity || 1)),
-        itemDiscountAmount: '0',
-        itemPaymentAmount: String(Number(price) * Number(goods.quantity || goods.buyQuantity || 1)),
+        itemDiscountAmount: String(goods.couponAmount || goods.discountAmount || '0'),
+        itemPaymentAmount: String(Math.max(Number(price) * Number(goods.quantity || goods.buyQuantity || 1) - Number(goods.couponAmount || goods.discountAmount || 0), 0)),
         goodsPaymentPrice: price,
         tagPrice: goods.tagPrice || null,
         tagText: goods.tagText || null,
@@ -2458,31 +2685,61 @@ app.get('/admin-order-export.js', (req, res) => {
 
 const adminAuth = createAdminAuth({ AdminAccount });
 
+const redeemSingleCoupon = async ({ couponNo, openid, orderNo, discountAmount, transaction }) => {
+  const coupon = await CouponRecord.findOne({ where: { couponNo }, transaction });
+  if (!coupon || coupon.status === 'used') return coupon;
+  if (coupon.status !== 'claimed') return coupon;
+
+  const usedCoupon = await getUsedCouponInChain(coupon, { transaction });
+  if (usedCoupon) return usedCoupon;
+
+  const usedAt = new Date();
+  await CouponRecord.update({
+    status: 'used',
+    usedByOpenid: openid || coupon.claimedByOpenid,
+    orderNo,
+    discountAmount: String(discountAmount || '0'),
+    usedAt,
+  }, {
+    where: {
+      ...getCouponChainWhere(coupon),
+      status: { [Op.in]: ['generated', 'claimed', 'forwarded'] },
+    },
+    transaction,
+  });
+  return CouponRecord.findOne({ where: { couponNo: coupon.couponNo }, transaction });
+};
+
 const redeemCouponForOrder = async (order) => {
-  if (!order || !order.couponNo) return null;
+  if (!order) return null;
+  const data = typeof order.toJSON === 'function' ? order.toJSON() : order;
+  const snapshot = data.couponSnapshot || {};
+
+  let coupons = [];
+  if (snapshot.mode === 'per-sku' && Array.isArray(snapshot.coupons) && snapshot.coupons.length) {
+    // 逐 SKU 用券：按快照中的去重券列表逐张核销。
+    coupons = snapshot.coupons
+      .map((item) => ({ couponNo: String(item.couponNo || '').trim(), discountAmount: String(item.discountAmount || '0') }))
+      .filter((item) => item.couponNo);
+  } else if (data.couponNo) {
+    // 单券：保持原有行为；同时兼容以逗号拼接的多券编号。
+    const couponNos = String(data.couponNo).split(',').map((cn) => cn.trim()).filter(Boolean);
+    coupons = couponNos.map((couponNo) => ({ couponNo, discountAmount: String(data.couponAmount || '0') }));
+  }
+  if (!coupons.length) return null;
+
   return CouponRecord.sequelize.transaction(async (transaction) => {
-    const coupon = await CouponRecord.findOne({ where: { couponNo: order.couponNo }, transaction });
-    if (!coupon || coupon.status === 'used') return coupon;
-    if (coupon.status !== 'claimed') return coupon;
-
-    const usedCoupon = await getUsedCouponInChain(coupon, { transaction });
-    if (usedCoupon) return usedCoupon;
-
-    const usedAt = new Date();
-    await CouponRecord.update({
-      status: 'used',
-      usedByOpenid: order.openid || coupon.claimedByOpenid,
-      orderNo: order.orderNo,
-      discountAmount: String(order.couponAmount || '0'),
-      usedAt,
-    }, {
-      where: {
-        ...getCouponChainWhere(coupon),
-        status: { [Op.in]: ['generated', 'claimed', 'forwarded'] },
-      },
-      transaction,
-    });
-    return CouponRecord.findOne({ where: { couponNo: coupon.couponNo }, transaction });
+    let lastCoupon = null;
+    for (const item of coupons) {
+      lastCoupon = await redeemSingleCoupon({
+        couponNo: item.couponNo,
+        openid: data.openid,
+        orderNo: data.orderNo,
+        discountAmount: item.discountAmount,
+        transaction,
+      });
+    }
+    return lastCoupon;
   });
 };
 
@@ -2815,6 +3072,7 @@ app.post('/api/user/sales/bind', async (req, res) => {
       sourcePage,
       sourcePath,
       sourceSpuId,
+      allowRebind: !bindOnlyNewUsers(),
     });
 
     res.send({ code: 0, data: result });
@@ -2831,8 +3089,10 @@ app.post('/api/user/invite-scenes/bind', async (req, res) => {
     const { authorizationCode, scene } = req.body || {};
     const codeOpenid = await getOpenidByCode(authorizationCode);
     const userOpenid = headerOpenid || codeOpenid || 'local_dev_user';
-    const result = await bindInviteSceneForUser({ userOpenid, scene });
-    if (!result.bound) return res.send({ code: -1, message: '推广二维码无效或用户身份缺失' });
+    const result = await bindInviteSceneForUser({ userOpenid, scene, allowRebind: !bindOnlyNewUsers() });
+    if (!result.bound && result.reason !== 'already-bound' && result.reason !== 'already-bound-same') {
+      return res.send({ code: -1, message: '推广二维码无效或用户身份缺失' });
+    }
     res.send({ code: 0, data: result });
   } catch (err) {
     console.error('绑定推广二维码失败:', err);
@@ -3075,22 +3335,58 @@ app.post('/api/coupon/share', async (req, res) => {
       return res.send({ code: -1, message: '当前用户不是员工身份，领取后不能继续转发' });
     }
 
+    // B端合作伙伴可选档位：可指定转发档位（templateType），但不得低于后台为其配置的最低折数。
+    const requestedTemplateType = String(req.body?.templateType || '').trim();
+    if (requestedTemplateType && !SCOPED_DISCOUNT_TEMPLATE_TYPES.includes(requestedTemplateType)) {
+      return res.send({ code: -1, message: '只能选择折扣档位（9折~5折）' });
+    }
+    const salesProfile = await SalesProfile.findOne({ where: { openid } });
+    const targetTemplateType = requestedTemplateType || coupon.templateType;
+    const tierCheck = checkCouponTemplateAllowedForSales(targetTemplateType, salesProfile);
+    if (!tierCheck.allowed) {
+      return res.send({
+        code: -1,
+        message: `该渠道代理最低可发 ${tierCheck.minValue} 折优惠券，不能转发 ${tierCheck.discountValue} 折券`,
+      });
+    }
+    const targetTemplate = requestedTemplateType && requestedTemplateType !== coupon.templateType
+      ? await getActiveCouponTemplate(requestedTemplateType)
+      : null;
+    if (requestedTemplateType && !targetTemplate) {
+      return res.send({ code: -1, message: '未知优惠券类型' });
+    }
+
     // 员工继续转发共享同一条优惠权益：转发人保留可用资格，任一成员核销后整条链路统一失效。
     const { childCoupon, share } = await CouponRecord.sequelize.transaction(async (transaction) => {
       const usedCoupon = await getUsedCouponInChain(coupon, { transaction });
       if (usedCoupon) throw new Error('该优惠券转发链路已被使用，请刷新后重试');
       const childCouponNo = buildCouponNo();
+      const parentMeta = coupon.meta && typeof coupon.meta === 'object' ? coupon.meta : {};
+      const scopeSpuIds = Array.isArray(parentMeta.scopeSpuIds) ? parentMeta.scopeSpuIds : [];
+      const scopeGoods = Array.isArray(parentMeta.scopeGoods) ? parentMeta.scopeGoods : [];
+      const childMeta = targetTemplate
+        ? {
+            ...targetTemplate,
+            scopeSpuIds,
+            scopeGoods,
+            meta: {
+              ...(targetTemplate.meta || {}),
+              scopeSpuIds,
+              scopeGoods,
+            },
+          }
+        : (coupon.meta || {});
       const childCoupon = await CouponRecord.create({
         couponNo: childCouponNo,
-        templateType: coupon.templateType,
-        title: coupon.title,
+        templateType: targetTemplate ? targetTemplate.templateType : coupon.templateType,
+        title: targetTemplate ? targetTemplate.title : coupon.title,
         status: 'generated',
         createdByOpenid: coupon.createdByOpenid,
         rootCouponNo: getCouponRootNo(coupon),
         parentCouponNo: coupon.couponNo,
         forwardedByOpenid: openid,
         forwardedAt: new Date(),
-        meta: coupon.meta || {},
+        meta: childMeta,
       }, { transaction });
       const share = await CouponShareRecord.create({
         shareId: buildCouponShareId(),
@@ -3439,6 +3735,69 @@ app.post('/api/admin/products/:spuId', adminAuth, async (req, res) => {
   }
 });
 
+// 读取每个 SKU 的供应商结算价（元）与渠道佣金率（0~1），供后台配置使用。
+app.get('/api/admin/products/:spuId/sku-commission', adminAuth, async (req, res) => {
+  try {
+    const spuId = String(req.params.spuId || '').trim();
+    const product = await Product.findOne({ where: { spuId } });
+    if (!product) return res.send({ code: -1, message: '商品不存在' });
+    const skuList = Array.isArray(product.skuList) ? product.skuList : [];
+    res.send({
+      code: 0,
+      data: skuList.map((sku) => ({
+        skuId: String(sku.skuId || '').trim(),
+        supplierPrice: Number(sku.supplierPrice) > 0 ? Number(sku.supplierPrice) / 100 : null,
+        commissionRate: Number(sku.commissionRate) >= 0 ? Number(sku.commissionRate) : null,
+      })),
+    });
+  } catch (err) {
+    res.send({ code: -1, message: err.message });
+  }
+});
+
+// 设置每个 SKU 的供应商结算价（元）与渠道佣金率（0~1）。
+app.post('/api/admin/products/:spuId/sku-commission', adminAuth, async (req, res) => {
+  try {
+    const spuId = String(req.params.spuId || '').trim();
+    const product = await Product.findOne({ where: { spuId } });
+    if (!product) return res.send({ code: -1, message: '商品不存在' });
+
+    const list = Array.isArray(req.body?.commissionList) ? req.body.commissionList : [];
+    if (!list.length) return res.send({ code: -1, message: '缺少 commissionList' });
+    const skuList = Array.isArray(product.skuList) ? product.skuList.map((sku) => ({ ...sku })) : [];
+    const bySkuId = new Map(skuList.map((sku) => [String(sku.skuId || '').trim(), sku]));
+
+    for (const entry of list) {
+      const skuId = String(entry?.skuId || '').trim();
+      const sku = bySkuId.get(skuId);
+      if (!sku) return res.send({ code: -1, message: `SKU 不存在：${skuId}` });
+
+      const rawSupplier = String(entry?.supplierPrice ?? '').trim();
+      if (rawSupplier) {
+        const parsed = Number(rawSupplier);
+        if (!Number.isFinite(parsed) || parsed < 0) return res.send({ code: -1, message: `供应商结算价格式不正确：${skuId}` });
+        sku.supplierPrice = Math.round(parsed * 100);
+      } else {
+        sku.supplierPrice = null;
+      }
+
+      const rawCommission = String(entry?.commissionRate ?? '').trim();
+      if (rawCommission) {
+        const parsed = Number(rawCommission);
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) return res.send({ code: -1, message: `佣金率需在 0~1 之间：${skuId}` });
+        sku.commissionRate = parsed;
+      } else {
+        sku.commissionRate = null;
+      }
+    }
+
+    await product.update({ skuList });
+    res.send({ code: 0, data: { spuId } });
+  } catch (err) {
+    res.send({ code: -1, message: err.message });
+  }
+});
+
 app.get('/api/admin/coupon-admins', adminAuth, async (req, res) => {
   try {
     const admins = await AdminWhitelist.findAll({ order: [['createdAt', 'DESC']] });
@@ -3610,6 +3969,30 @@ app.get('/api/admin/invite-scenes/:scene/bound-users', adminAuth, async (req, re
   }
 });
 
+app.get('/api/admin/invite-scenes/:scene/sku-breakdown', adminAuth, async (req, res) => {
+  try {
+    const scene = String(req.params.scene || '').trim();
+    const item = await InviteScene.findOne({ where: { scene } });
+    if (!item) return res.send({ code: -1, message: '推广二维码不存在' });
+    const orders = await querySkuBreakdownOrders({ inviteScene: scene });
+    res.send({ code: 0, data: buildSkuBreakdown(orders) });
+  } catch (err) {
+    res.send({ code: -1, message: err.message });
+  }
+});
+
+app.get('/api/admin/invite-scenes/:scene/sku-export', adminAuth, async (req, res) => {
+  try {
+    const scene = String(req.params.scene || '').trim();
+    const item = await InviteScene.findOne({ where: { scene } });
+    if (!item) return res.send({ code: -1, message: '推广二维码不存在' });
+    const orders = await querySkuBreakdownOrders({ inviteScene: scene });
+    sendSkuBreakdownCsv(res, `推广二维码SKU明细_${scene.slice(0, 12)}.csv`, buildSkuBreakdown(orders));
+  } catch (err) {
+    res.send({ code: -1, message: err.message });
+  }
+});
+
 app.get('/api/admin/invite-scenes/:scene/qrcode', adminAuth, async (req, res) => {
   try {
     const scene = String(req.params.scene || '').trim();
@@ -3672,6 +4055,32 @@ app.get('/api/admin/sales/:openid/bound-users', adminAuth, async (req, res) => {
     }
     const users = await buildBoundUsersForSales(openid);
     res.send({ code: 0, data: users });
+  } catch (err) {
+    res.send({ code: -1, message: err.message });
+  }
+});
+
+app.get('/api/admin/sales/:openid/sku-breakdown', adminAuth, async (req, res) => {
+  try {
+    const openid = String(req.params.openid || '').trim();
+    if (!openid) return res.send({ code: -1, message: '缺少销售 openid' });
+    const salesProfile = await SalesProfile.findOne({ where: { openid } });
+    if (!salesProfile) return res.send({ code: -1, message: '销售不存在' });
+    const orders = await querySkuBreakdownOrders({ salesOpenid: openid });
+    res.send({ code: 0, data: buildSkuBreakdown(orders) });
+  } catch (err) {
+    res.send({ code: -1, message: err.message });
+  }
+});
+
+app.get('/api/admin/sales/:openid/sku-export', adminAuth, async (req, res) => {
+  try {
+    const openid = String(req.params.openid || '').trim();
+    if (!openid) return res.send({ code: -1, message: '缺少销售 openid' });
+    const salesProfile = await SalesProfile.findOne({ where: { openid } });
+    if (!salesProfile) return res.send({ code: -1, message: '销售不存在' });
+    const orders = await querySkuBreakdownOrders({ salesOpenid: openid });
+    sendSkuBreakdownCsv(res, `销售SKU明细_${openid.slice(0, 8)}.csv`, buildSkuBreakdown(orders));
   } catch (err) {
     res.send({ code: -1, message: err.message });
   }
@@ -3814,6 +4223,7 @@ app.post('/api/admin/sales/bindings/reassign', adminAuth, async (req, res) => {
       sourcePage: 'admin-sales',
       sourcePath: '/admin/sales',
       sourceSpuId: '',
+      allowRebind: true,
     });
     if (!result.bound) return res.send({ code: -1, message: '客户绑定失败' });
 
@@ -3902,6 +4312,28 @@ app.post('/api/admin/sales/:openid/remark-name', adminAuth, async (req, res) => 
   }
 });
 
+// 设置渠道代理可发优惠券的最低折数（如 7 表示 7 折及以上；传空/0 表示不限制）。
+app.post('/api/admin/sales/:openid/min-coupon-discount', adminAuth, async (req, res) => {
+  try {
+    const openid = String(req.params.openid || '').trim();
+    const rawValue = req.body?.minCouponDiscountValue;
+    const salesProfile = await SalesProfile.findOne({ where: { openid } });
+    if (!salesProfile) return res.send({ code: -1, message: '销售不存在' });
+
+    let value = null;
+    if (rawValue !== undefined && rawValue !== null && String(rawValue).trim() !== '') {
+      value = Number(rawValue);
+      if (!Number.isFinite(value) || value < 0 || value > 10) {
+        return res.send({ code: -1, message: '最低折数需在 0~10 之间（如 7 表示 7 折）' });
+      }
+    }
+    await salesProfile.update({ minCouponDiscountValue: value });
+    res.send({ code: 0, data: formatSalesProfile(salesProfile) });
+  } catch (err) {
+    res.send({ code: -1, message: err.message });
+  }
+});
+
 app.get('/api/admin/latest-users', adminAuth, async (req, res) => {
   try {
     const users = await User.findAll({
@@ -3970,6 +4402,11 @@ app.post('/api/admin/sales', adminAuth, async (req, res) => {
     const salesName = String(req.body?.salesName || '').trim();
     const remarkName = String(req.body?.remarkName || '').trim();
     const remark = String(req.body?.remark || '').trim();
+    const minCouponDiscountValue = req.body?.minCouponDiscountValue !== undefined
+      && req.body?.minCouponDiscountValue !== null
+      && String(req.body?.minCouponDiscountValue).trim() !== ''
+      ? Number(req.body?.minCouponDiscountValue)
+      : null;
     if (!openid) return res.send({ code: -1, message: '请填写 openid' });
 
     const user = await User.findOne({ where: { openid } });
@@ -3985,6 +4422,7 @@ app.post('/api/admin/sales', adminAuth, async (req, res) => {
       userNickName: String(user.nickName || '').trim(),
       // 旧字段不再写入，用户备注统一保存到 Users.remarkName。
       remark,
+      minCouponDiscountValue,
     });
     if (Object.prototype.hasOwnProperty.call(req.body || {}, 'remarkName')) {
       await user.update({ remarkName });
@@ -5222,6 +5660,27 @@ app.post('/api/order/settle', async (req, res) => {
       };
     });
 
+    // 逐 SKU 用券：为每个商品行计算可用优惠券、逐行抵扣金额以及最优（抵扣最大）券。
+    const skuCouponList = skuDetailVos.map((line) => {
+      const couponOptions = couponCandidates
+        .filter(({ coupon, amount, quotaReason }) => (
+          amount > 0 && !quotaReason && calculateCouponDiscountForLine(coupon, line) > 0
+        ))
+        .map(({ coupon }) => ({
+          couponNo: coupon.couponNo,
+          discountAmount: String(calculateCouponDiscountForLine(coupon, line)),
+        }))
+        .sort((a, b) => Number(b.discountAmount) - Number(a.discountAmount));
+      const best = couponOptions[0] || null;
+      return {
+        spuId: line.spuId,
+        skuId: line.skuId,
+        couponOptions,
+        bestCouponNo: best ? best.couponNo : '',
+        bestDiscountAmount: best ? best.discountAmount : '0',
+      };
+    });
+
     res.send({
       code: 0,
       data: {
@@ -5244,6 +5703,7 @@ app.post('/api/order/settle', async (req, res) => {
         selectedCoupon: selectedCoupon
           ? { ...formatCouponRecord(selectedCoupon.coupon), discountAmount: String(selectedCoupon.amount) }
           : null,
+        skuCouponList,
         storeGoodsList: [
           {
             storeId: '1',
@@ -5251,6 +5711,7 @@ app.post('/api/order/settle', async (req, res) => {
             storeTotalPayAmount: totalPayAmount,
             skuDetailVos,
             couponList: settleCouponList,
+            skuCouponList,
           },
         ],
         inValidGoodsList: null,
@@ -6209,30 +6670,97 @@ app.post('/api/order/create', async (req, res) => {
     if (calcTotal <= 0) {
       return res.send({ code: -1, message: '订单金额异常' });
     }
+    // 逐 SKU 用券：仅当前端在任一商品行上携带 couponNo 时启用。
+    const hasPerLineCoupon = pricedGoodsList.some((line) => String(line.couponNo || '').trim());
     const couponWhere = { claimedByOpenid: openid, status: 'claimed' };
-    if (couponNo) couponWhere.couponNo = String(couponNo);
+    // 逐 SKU 模式下按行解析券，需取回该用户全部已领取券，因此不做单券过滤。
+    if (couponNo && !hasPerLineCoupon) couponWhere.couponNo = String(couponNo);
     const claimedCoupons = await CouponRecord.findAll({
       where: couponWhere,
       order: [['claimedAt', 'ASC'], ['createdAt', 'ASC']],
     });
-    let selectedCoupon = claimedCoupons
-      .map((coupon) => ({
-        coupon,
-        amount: calculateCouponDiscount(coupon, pricedGoodsList, calcTotal),
-      }))
-      .find((item) => item.amount > 0);
-    if (selectedCoupon) {
-      const quotaReason = await getEmployeeCouponMonthlyQuotaReason(openid, selectedCoupon.coupon, pricedGoodsList);
-      if (quotaReason) return res.send({ code: -1, message: quotaReason });
+
+    let couponAmount = 0;
+    let freight = { amount: 0, snapshot: null };
+    let orderCouponNo = null;
+    let couponSnapshot = null;
+    let finalGoodsList = pricedGoodsList;
+
+    if (hasPerLineCoupon) {
+      // 逐 SKU 用券模式：逐行解析券并计算该行抵扣，汇总到订单级金额。
+      const couponByNo = new Map(claimedCoupons.map((coupon) => [coupon.couponNo, coupon]));
+      const resolvedLines = [];
+      let totalCouponAmount = 0;
+      const usedCouponNos = [];
+      for (const line of pricedGoodsList) {
+        const lineCouponNo = String(line.couponNo || '').trim();
+        if (!lineCouponNo) {
+          resolvedLines.push(line);
+          continue;
+        }
+        const coupon = couponByNo.get(lineCouponNo);
+        if (!coupon || coupon.status !== 'claimed') {
+          return res.send({ code: -1, message: '优惠券不可用' });
+        }
+        const lineDiscount = calculateCouponDiscountForLine(coupon, line);
+        const orderLevelAmount = calculateCouponDiscount(coupon, pricedGoodsList, calcTotal);
+        if (lineDiscount <= 0 || orderLevelAmount <= 0) {
+          return res.send({ code: -1, message: '优惠券不可用' });
+        }
+        totalCouponAmount += lineDiscount;
+        usedCouponNos.push(lineCouponNo);
+        resolvedLines.push({
+          ...line,
+          couponNo: lineCouponNo,
+          couponAmount: String(lineDiscount),
+          discountAmount: String(lineDiscount),
+        });
+      }
+      const distinctCouponNos = Array.from(new Set(usedCouponNos));
+      for (const couponNoItem of distinctCouponNos) {
+        const quotaReason = await getEmployeeCouponMonthlyQuotaReason(openid, couponByNo.get(couponNoItem), pricedGoodsList);
+        if (quotaReason) return res.send({ code: -1, message: quotaReason });
+      }
+      couponAmount = totalCouponAmount;
+      // couponNo 列为 VARCHAR(64)，多券时不能逗号拼接；完整券列表以 couponSnapshot.coupons 为准，这里仅存首个用于展示。
+      orderCouponNo = distinctCouponNos[0] || null;
+      couponSnapshot = {
+        mode: 'per-sku',
+        coupons: distinctCouponNos.map((couponNoItem) => ({
+          couponNo: couponNoItem,
+          discountAmount: String(
+            resolvedLines
+              .filter((line) => line.couponNo === couponNoItem)
+              .reduce((sum, line) => sum + Number(line.discountAmount || 0), 0),
+          ),
+        })),
+        totalDiscountAmount: String(couponAmount),
+      };
+      finalGoodsList = resolvedLines;
+      // 逐 SKU 模式下不叠加员工券快递费，保持各 SKU 独立抵扣的简单语义。
+    } else {
+      // 单券模式：保持原有逻辑不变。
+      let selectedCoupon = claimedCoupons
+        .map((coupon) => ({
+          coupon,
+          amount: calculateCouponDiscount(coupon, pricedGoodsList, calcTotal),
+        }))
+        .find((item) => item.amount > 0);
+      if (selectedCoupon) {
+        const quotaReason = await getEmployeeCouponMonthlyQuotaReason(openid, selectedCoupon.coupon, pricedGoodsList);
+        if (quotaReason) return res.send({ code: -1, message: quotaReason });
+      }
+      couponAmount = selectedCoupon ? selectedCoupon.amount : 0;
+      freight = selectedCoupon
+        ? await getCouponFreight(selectedCoupon.coupon, pricedGoodsList, { isOnlyPayment: !!isOnlyPayment })
+        : { amount: 0, snapshot: null };
+      orderCouponNo = selectedCoupon ? selectedCoupon.coupon.couponNo : null;
+      couponSnapshot = selectedCoupon
+        ? { ...formatCouponRecord(selectedCoupon.coupon), discountAmount: String(couponAmount) }
+        : null;
     }
-    const couponAmount = selectedCoupon ? selectedCoupon.amount : 0;
-    const freight = selectedCoupon
-      ? await getCouponFreight(selectedCoupon.coupon, pricedGoodsList, { isOnlyPayment: !!isOnlyPayment })
-      : { amount: 0, snapshot: null };
+
     const paymentAmount = Math.max(calcTotal - couponAmount + freight.amount, 1);
-    const couponSnapshot = selectedCoupon
-      ? { ...formatCouponRecord(selectedCoupon.coupon), discountAmount: String(couponAmount) }
-      : null;
     const [boundSales, inviteScene] = await Promise.all([
       getBoundSalesForUser(openid),
       getBoundInviteSceneForUser(openid),
@@ -6252,10 +6780,10 @@ app.post('/api/order/create', async (req, res) => {
       paymentAmount: String(paymentAmount),
       freightFee: String(freight.amount),
       freightSnapshot: freight.snapshot,
-      couponNo: selectedCoupon ? selectedCoupon.coupon.couponNo : null,
+      couponNo: orderCouponNo,
       couponAmount: String(couponAmount),
       couponSnapshot,
-      goodsList: pricedGoodsList, // 完整商品快照（含名称、图片、规格、单价、数量）
+      goodsList: sanitizeGoodsListForClient(finalGoodsList), // 完整商品快照（含名称、图片、规格、单价、数量，剥离成本敏感字段）
       userAddress: userAddress || null,
       userName: userName || '',
       isOnlyPayment: !!isOnlyPayment,
@@ -6307,7 +6835,7 @@ app.post('/api/order/create', async (req, res) => {
         couponAmount: order.couponAmount,
         couponSnapshot: order.couponSnapshot,
         orderStatus: order.orderStatus,
-        goodsList: order.goodsList,
+        goodsList: sanitizeGoodsListForClient(order.goodsList),
         ...payData,
       },
     });
@@ -6429,7 +6957,7 @@ app.post('/api/order/pay', async (req, res) => {
         totalAmount: order.totalAmount,
         paymentAmount: order.paymentAmount,
         orderStatus: order.orderStatus,
-        goodsList: order.goodsList,
+        goodsList: sanitizeGoodsListForClient(order.goodsList),
         ...payData,
       },
     });

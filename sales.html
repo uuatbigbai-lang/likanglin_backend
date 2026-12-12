@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>销售管理</title>
+  <title>实名销售管理</title>
   <link rel="icon" href="data:,">
   <style>
     * { box-sizing: border-box; }
@@ -104,6 +104,15 @@
     button:disabled {
       cursor: not-allowed;
       opacity: 0.55;
+    }
+    select {
+      min-height: 40px;
+      border: 1px solid #d0d5dd;
+      border-radius: 6px;
+      padding: 0 10px;
+      background: #fff;
+      color: #172033;
+      font-size: 14px;
     }
     .table-wrap {
       overflow-x: auto;
@@ -234,7 +243,7 @@
   <main class="shell">
     <header class="topbar">
       <div>
-        <h1>销售管理</h1>
+        <h1>实名销售管理</h1>
         <p class="muted">查看销售名字、卖货数量、销售额和注册时间。销售账号仍然从后台首页的“最新登录用户”中添加。</p>
       </div>
       <div class="panel admin-card">
@@ -266,13 +275,14 @@
               <th style="width:120px">订单数</th>
               <th style="width:120px">卖出货数</th>
               <th style="width:140px">销售额</th>
+              <th style="width:120px">最低折数</th>
               <th style="width:120px">绑定用户数</th>
               <th style="width:180px">注册时间</th>
               <th style="width:120px">操作</th>
             </tr>
           </thead>
           <tbody id="salesBody">
-            <tr><td colspan="9" class="empty">正在加载销售数据...</td></tr>
+            <tr><td colspan="10" class="empty">正在加载销售数据...</td></tr>
           </tbody>
         </table>
       </div>
@@ -388,6 +398,47 @@
     </div>
   </div>
 
+  <div id="skuBreakdownModal" class="modal" aria-hidden="true">
+    <div class="modal-card panel" role="dialog" aria-modal="true" aria-labelledby="skuBreakdownTitle">
+      <div class="modal-head">
+        <div>
+          <h3 id="skuBreakdownTitle" class="modal-title">SKU 销售明细</h3>
+          <div id="skuBreakdownMeta" class="small" style="margin-top:4px">-</div>
+        </div>
+        <button id="closeSkuBreakdownModal" class="subtle" type="button">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div class="card-head" style="margin-bottom:12px">
+          <label class="small" for="skuMonthFilter">月份筛选</label>
+          <div class="row-actions">
+            <select id="skuMonthFilter"></select>
+            <button id="skuExportBtn" class="subtle" type="button">按月导出CSV</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>商品名</th>
+                <th>SKU</th>
+                <th>数量</th>
+                <th>实收金额</th>
+                <th>供应商结算</th>
+                <th>佣金</th>
+              </tr>
+            </thead>
+            <tbody id="skuBreakdownBody">
+              <tr><td colspan="6" class="empty">正在加载 SKU 明细...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button id="skuBreakdownConfirmClose" class="subtle" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     const state = {
       authToken: '',
@@ -395,6 +446,8 @@
       activeSalesBoundUsers: null,
       salesList: [],
       selectedBoundUser: null,
+      skuBreakdown: null,
+      skuExportUrl: '',
     };
     const AUTH_STORAGE_KEY = 'admin-auth-v1';
     const $ = (id) => document.getElementById(id);
@@ -486,6 +539,114 @@
       const modal = $('boundUsersModal');
       modal.classList.remove('show');
       modal.setAttribute('aria-hidden', 'true');
+    }
+
+    function openSkuBreakdownModal() {
+      const modal = $('skuBreakdownModal');
+      modal.classList.add('show');
+      modal.setAttribute('aria-hidden', 'false');
+    }
+
+    function closeSkuBreakdownModal() {
+      const modal = $('skuBreakdownModal');
+      modal.classList.remove('show');
+      modal.setAttribute('aria-hidden', 'true');
+    }
+
+    function currentSkuItems() {
+      const data = state.skuBreakdown || { items: [], byMonth: [], summary: {} };
+      const month = $('skuMonthFilter').value;
+      if (!month) return { items: data.items || [], summary: data.summary || {} };
+      const group = (data.byMonth || []).find((item) => item.month === month);
+      const items = group?.items || [];
+      const summary = items.reduce((acc, item) => ({
+        quantity: acc.quantity + Number(item.quantity || 0),
+        saleAmount: acc.saleAmount + Number(item.saleAmount || 0),
+        supplierAmount: acc.supplierAmount + Number(item.supplierAmount || 0),
+        commissionAmount: acc.commissionAmount + Number(item.commissionAmount || 0),
+      }), { quantity: 0, saleAmount: 0, supplierAmount: 0, commissionAmount: 0 });
+      return { items, summary };
+    }
+
+    function renderSkuBreakdown(items = [], summary = {}) {
+      const body = items.length ? items.map((item) => `
+        <tr>
+          <td>${escapeHtml(item.goodsName || '-')}</td>
+          <td>${escapeHtml(item.skuId || item.key || '-')}</td>
+          <td>${escapeHtml(item.quantity || 0)}</td>
+          <td>${escapeHtml(money(item.saleAmount || 0))}</td>
+          <td>${escapeHtml(money(item.supplierAmount || 0))}</td>
+          <td>${escapeHtml(money(item.commissionAmount || 0))}</td>
+        </tr>
+      `).join('') : '<tr><td colspan="6" class="empty">暂无 SKU 明细</td></tr>';
+      const footer = items.length ? `
+        <tr style="font-weight:700">
+          <td colspan="2">合计</td>
+          <td>${escapeHtml(summary.quantity || 0)}</td>
+          <td>${escapeHtml(money(summary.saleAmount || 0))}</td>
+          <td>${escapeHtml(money(summary.supplierAmount || 0))}</td>
+          <td>${escapeHtml(money(summary.commissionAmount || 0))}</td>
+        </tr>
+      ` : '';
+      $('skuBreakdownBody').innerHTML = body + footer;
+    }
+
+    function renderSkuBreakdownForCurrentMonth() {
+      const { items, summary } = currentSkuItems();
+      renderSkuBreakdown(items, summary);
+    }
+
+    function openSkuExport() {
+      if (!state.skuExportUrl) return;
+      const url = state.authToken ? `${state.skuExportUrl}?token=${encodeURIComponent(state.authToken)}` : state.skuExportUrl;
+      window.open(url, '_blank');
+    }
+
+    async function openSkuBreakdownPopup(salesOpenid, salesName) {
+      $('skuBreakdownTitle').textContent = 'SKU 销售明细';
+      $('skuBreakdownMeta').textContent = `${salesName || '销售'} / ${salesOpenid}`;
+      $('skuBreakdownBody').innerHTML = '<tr><td colspan="6" class="empty">正在加载 SKU 明细...</td></tr>';
+      $('skuMonthFilter').innerHTML = '<option value="">全部</option>';
+      openSkuBreakdownModal();
+      try {
+        const json = await requestJson(`/api/admin/sales/${encodeURIComponent(salesOpenid)}/sku-breakdown`, { headers: headers() });
+        const data = json.data || { items: [], byMonth: [], summary: {} };
+        state.skuBreakdown = data;
+        state.skuExportUrl = `/api/admin/sales/${encodeURIComponent(salesOpenid)}/sku-export`;
+        const months = (data.byMonth || []).map((item) => item.month).filter(Boolean);
+        $('skuMonthFilter').innerHTML = '<option value="">全部</option>' + months.map((month) => `<option value="${escapeHtml(month)}">${escapeHtml(month)}</option>`).join('');
+        renderSkuBreakdownForCurrentMonth();
+      } catch (err) {
+        $('skuBreakdownBody').innerHTML = `<tr><td colspan="6" class="empty">${escapeHtml(err.message)}</td></tr>`;
+        showNotice(err.message, true);
+      }
+    }
+
+    async function editMinCouponDiscount(openid, currentValue) {
+      const normalizedOpenid = String(openid || '').trim();
+      if (!normalizedOpenid) return;
+      const raw = window.prompt('请输入最低优惠券折扣（例如 7 表示 7 折；留空表示不限）', currentValue || '');
+      if (raw === null) return;
+      const trimmed = raw.trim();
+      let value = null;
+      if (trimmed !== '') {
+        value = Number(trimmed);
+        if (!Number.isFinite(value) || value < 0 || value > 10) {
+          showNotice('最低折数需在 0~10 之间（如 7 表示 7 折）', true);
+          return;
+        }
+      }
+      try {
+        await requestJson(`/api/admin/sales/${encodeURIComponent(normalizedOpenid)}/min-coupon-discount`, {
+          method: 'POST',
+          headers: headers(),
+          body: JSON.stringify({ minCouponDiscountValue: value }),
+        });
+        showNotice('最低折数已更新');
+        await loadSales();
+      } catch (err) {
+        showNotice(err.message, true);
+      }
     }
 
     function renderBoundUsers(users = []) {
@@ -649,8 +810,25 @@
             </td>
             <td>${escapeHtml(item.openid || '-')}</td>
             <td>${escapeHtml(item.orderCount || 0)}</td>
-            <td>${escapeHtml(item.soldQuantity || 0)}</td>
+            <td>
+              <button
+                class="link-button"
+                type="button"
+                data-action="show-sku-breakdown"
+                data-openid="${escapeHtml(item.openid || '')}"
+                data-sales-name="${escapeHtml(item.salesName || item.userNickName || '未命名销售')}"
+              >${escapeHtml(item.soldQuantity || 0)}</button>
+            </td>
             <td>${escapeHtml(money(item.totalSalesAmount || 0))}</td>
+            <td>
+              <button
+                class="link-button"
+                type="button"
+                data-action="edit-min-coupon-discount"
+                data-openid="${escapeHtml(item.openid || '')}"
+                data-value="${escapeHtml(item.minCouponDiscountValue != null ? item.minCouponDiscountValue : '')}"
+              >${item.minCouponDiscountValue != null ? `${escapeHtml(item.minCouponDiscountValue)}折` : '不限'}</button>
+            </td>
             <td>
               <button
                 class="link-button"
@@ -667,9 +845,9 @@
               <button class="subtle" type="button" data-action="delete-sales" data-openid="${escapeHtml(item.openid || '')}">删除</button>
             </td>
           </tr>
-        `).join('') : '<tr><td colspan="9" class="empty">暂无销售</td></tr>';
+        `).join('') : '<tr><td colspan="10" class="empty">暂无销售</td></tr>';
       } catch (err) {
-        $('salesBody').innerHTML = `<tr><td colspan="9" class="empty">${escapeHtml(err.message)}</td></tr>`;
+        $('salesBody').innerHTML = `<tr><td colspan="10" class="empty">${escapeHtml(err.message)}</td></tr>`;
         showNotice(err.message, true);
       } finally {
         button.disabled = false;
@@ -768,6 +946,17 @@
         return;
       }
 
+      const skuTarget = event.target.closest('[data-action="show-sku-breakdown"]');
+      if (skuTarget) {
+        await openSkuBreakdownPopup(skuTarget.dataset.openid, skuTarget.dataset.salesName);
+        return;
+      }
+      const minDiscountTarget = event.target.closest('[data-action="edit-min-coupon-discount"]');
+      if (minDiscountTarget) {
+        await editMinCouponDiscount(minDiscountTarget.dataset.openid, minDiscountTarget.dataset.value || '');
+        return;
+      }
+
       const target = event.target.closest('[data-action="delete-sales"]');
       if (!target) return;
       try {
@@ -818,6 +1007,10 @@
     $('boundUsersConfirmClose').addEventListener('click', closeBoundUsersModal);
     $('closeReassignBoundUserModal').addEventListener('click', closeReassignBoundUserModal);
     $('reassignBoundUserCancel').addEventListener('click', closeReassignBoundUserModal);
+    $('closeSkuBreakdownModal').addEventListener('click', closeSkuBreakdownModal);
+    $('skuBreakdownConfirmClose').addEventListener('click', closeSkuBreakdownModal);
+    $('skuMonthFilter').addEventListener('change', renderSkuBreakdownForCurrentMonth);
+    $('skuExportBtn').addEventListener('click', openSkuExport);
     $('boundUsersModal').addEventListener('click', (event) => {
       if (event.target === $('boundUsersModal')) {
         closeBoundUsersModal();
@@ -826,8 +1019,12 @@
     $('reassignBoundUserModal').addEventListener('click', (event) => {
       if (event.target === $('reassignBoundUserModal')) closeReassignBoundUserModal();
     });
+    $('skuBreakdownModal').addEventListener('click', (event) => {
+      if (event.target === $('skuBreakdownModal')) closeSkuBreakdownModal();
+    });
     window.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape') return;
+      if ($('skuBreakdownModal').classList.contains('show')) return closeSkuBreakdownModal();
       if ($('reassignBoundUserModal').classList.contains('show')) return closeReassignBoundUserModal();
       if ($('boundUsersModal').classList.contains('show')) closeBoundUsersModal();
     });

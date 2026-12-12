@@ -648,6 +648,12 @@ const SalesProfile = sequelize.define("SalesProfile", {
     defaultValue: "",
     comment: "备注",
   },
+  minCouponDiscountValue: {
+    type: DataTypes.DECIMAL(4, 1),
+    allowNull: true,
+    defaultValue: null,
+    comment: "渠道代理可发优惠券的最低折数（折扣券 value ≥ 此值），null 表示不限制",
+  },
 });
 
 const UserSalesBinding = sequelize.define("UserSalesBinding", {
@@ -1292,6 +1298,12 @@ async function ensureOnlineSchema() {
     defaultValue: "",
     comment: "后台管理备注名",
   });
+  await ensureColumn("SalesProfiles", "minCouponDiscountValue", {
+    type: DataTypes.DECIMAL(4, 1),
+    allowNull: true,
+    defaultValue: null,
+    comment: "渠道代理可发优惠券的最低折数（折扣券 value ≥ 此值），null 表示不限制",
+  });
   await ensureColumn("UserSalesBindingRecords", "bindingStatus", {
     type: DataTypes.STRING(16),
     allowNull: false,
@@ -1580,6 +1592,120 @@ async function takeFmtIntentProductOffSale() {
   );
 }
 
+// 下架「肠道菌群检测套装（1788）」(spu_probiotic_08)：保留商品物料，仅对用户隐藏（status=0 下架）。
+// 幂等，每次启动都会确保该商品处于下架状态，避免 /api/products/seed 重新上架。
+async function takeProbioticKitOffSale() {
+  return Product.update(
+    { status: 0, isPutOnSale: 0 },
+    { where: { spuId: 'spu_probiotic_08' } }
+  );
+}
+
+// 「喷喷呱呱叫」新商品线：3 个 SPU / 5 个 SKU（刮痧液、通经络精华有 30ml/60ml 双规格，眼部精华单规格）。
+// 图片约定见 productPictures.js：云存储 goodsPicture/<spuId>/bannerN.png、detailN.png、thumb.png、<skuId>.png。
+const PENGPENG_SIZE_SPEC = (values) => ({
+  specId: 'spec_size',
+  title: '规格',
+  specValueList: values.map((item) => ({ specValueId: item.id, specValue: item.label, image: '' })),
+});
+const penpengSku = (skuId, specValueId, priceFen, { usePicture = false } = {}) => ({
+  skuId,
+  pictureSkuId: usePicture ? skuId : 'sku1',
+  usePicture,
+  specInfo: specValueId ? [{ specId: 'spec_size', specValueId }] : [],
+  priceInfo: [{ priceType: 1, price: String(priceFen) }],
+  stockInfo: { stockQuantity: 9999, safeStockQuantity: 0, soldQuantity: 0 },
+});
+const PENGPENG_PRODUCTS = [
+  {
+    spuId: 'spu_pengpeng_guasha',
+    title: '喷喷呱呱叫 刮痧液',
+    brief: '',
+    price: 128,
+    badge: '',
+    couponTemplateTypes: null,
+    couponConfigVersion: 2,
+    useThumb: true,
+    usePicture: true,
+    bannerLength: 5,
+    detailPicLength: 4,
+    sort: 110,
+    minSalePrice: 12800,
+    maxSalePrice: 22800,
+    soldNum: 0,
+    spuStockQuantity: 99999,
+    isPutOnSale: 1,
+    specList: [PENGPENG_SIZE_SPEC([
+      { id: 'size_30ml', label: '30ml' },
+      { id: 'size_60ml', label: '60ml' },
+    ])],
+    skuList: [
+      penpengSku('spu_pengpeng_guasha_30ml', 'size_30ml', 12800, { usePicture: true }),
+      penpengSku('spu_pengpeng_guasha_60ml', 'size_60ml', 22800, { usePicture: true }),
+    ],
+  },
+  {
+    spuId: 'spu_pengpeng_tongjingluo',
+    title: '喷喷呱呱叫 通经络精华',
+    brief: '',
+    price: 168,
+    badge: '',
+    couponTemplateTypes: null,
+    couponConfigVersion: 2,
+    useThumb: true,
+    usePicture: false,
+    bannerLength: 4,
+    detailPicLength: 3,
+    sort: 100,
+    minSalePrice: 16800,
+    maxSalePrice: 28600,
+    soldNum: 0,
+    spuStockQuantity: 99999,
+    isPutOnSale: 1,
+    specList: [PENGPENG_SIZE_SPEC([
+      { id: 'size_30ml', label: '30ml' },
+      { id: 'size_60ml', label: '60ml' },
+    ])],
+    skuList: [
+      penpengSku('spu_pengpeng_tongjingluo_30ml', 'size_30ml', 16800),
+      penpengSku('spu_pengpeng_tongjingluo_60ml', 'size_60ml', 28600),
+    ],
+  },
+  {
+    spuId: 'spu_pengpeng_yanbu',
+    title: '喷喷呱呱叫 眼部精华',
+    brief: '',
+    price: 486,
+    badge: '',
+    couponTemplateTypes: null,
+    couponConfigVersion: 2,
+    useThumb: true,
+    usePicture: false,
+    bannerLength: 6,
+    detailPicLength: 3,
+    sort: 90,
+    minSalePrice: 48600,
+    maxSalePrice: 48600,
+    soldNum: 0,
+    spuStockQuantity: 99999,
+    isPutOnSale: 1,
+    specList: [],
+    skuList: [
+      penpengSku('spu_pengpeng_yanbu_30ml', null, 48600),
+    ],
+  },
+];
+
+// 非破坏性：仅当商品不存在时创建，避免覆盖后台已配置的员工价/优惠券等。
+async function ensurePengpengProducts() {
+  for (const product of PENGPENG_PRODUCTS) {
+    await Product.findOrCreate({
+      where: { spuId: product.spuId },
+      defaults: product,
+    });
+  }
+}
+
 // 数据库初始化方法
 async function init() {
   for (const model of syncModels) {
@@ -1593,6 +1719,8 @@ async function init() {
   await migrateLegacyCouponProductRelations();
   await ensureFmtIntentProduct();
   await takeFmtIntentProductOffSale();
+  await takeProbioticKitOffSale();
+  await ensurePengpengProducts();
 }
 
 // 导出初始化方法和模型

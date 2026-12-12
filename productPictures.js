@@ -100,12 +100,16 @@ const withCloudProductPictures = (product) => {
     primaryImage,
     images: banners,
     skuList: Array.isArray(data.skuList)
-      ? data.skuList.map((sku) => ({
-          ...sku,
-          skuImage: usePicture || sku.usePicture
-            ? getSkuPicture(pictureSpuId, sku.pictureSkuId || sku.skuId)
-            : primaryImage,
-        }))
+      ? data.skuList.map((sku) => {
+          // 供应商结算价/佣金率为后台结算敏感字段，不对 C 端公开。
+          const { supplierPrice, commissionRate, ...rest } = sku || {};
+          return {
+            ...rest,
+            skuImage: usePicture || sku.usePicture
+              ? getSkuPicture(pictureSpuId, sku.pictureSkuId || sku.skuId)
+              : primaryImage,
+          };
+        })
       : data.skuList,
     desc: getProductDetails(pictureSpuId, detailCount),
   };

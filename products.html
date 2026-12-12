@@ -102,6 +102,56 @@
       color: #667085;
       text-align: center;
     }
+    .modal {
+      position: fixed;
+      inset: 0;
+      display: none;
+      place-items: center;
+      padding: 20px;
+      background: rgba(16, 24, 40, 0.55);
+      z-index: 50;
+    }
+    .modal.show { display: grid; }
+    .modal-card {
+      width: min(680px, 100%);
+      max-height: 88vh;
+      overflow: auto;
+      border-radius: 16px;
+      background: #fff;
+      padding: 22px;
+    }
+    .modal-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .modal-head h2 {
+      margin: 0;
+      font-size: 20px;
+      line-height: 28px;
+    }
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 10px;
+      margin-top: 20px;
+    }
+    .sku-commission-row {
+      display: grid;
+      grid-template-columns: 1fr 180px 160px;
+      gap: 12px;
+      align-items: center;
+      padding: 10px 0;
+      border-bottom: 1px solid #eef2f6;
+    }
+    .sku-commission-row input { min-width: 0; width: 100%; }
+    .sku-commission-row .sku-id {
+      font-size: 13px;
+      color: #475467;
+      line-height: 20px;
+    }
     @media (max-width: 900px) {
       body { padding: 16px; }
       .card { padding: 16px; }
@@ -136,12 +186,30 @@
     </section>
   </main>
 
+  <div id="skuCommissionModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="skuCommissionTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="skuCommissionTitle">SKU 佣金配置</h2>
+          <div id="skuCommissionMeta" class="small"></div>
+        </div>
+        <button id="closeSkuCommission" class="subtle" type="button">关闭</button>
+      </div>
+      <div id="skuCommissionList"></div>
+      <div class="modal-actions">
+        <button id="cancelSkuCommission" class="subtle" type="button">取消</button>
+        <button id="saveSkuCommission" type="button">保存</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     const AUTH_STORAGE_KEY = 'admin-auth-v1';
     const state = {
       authToken: '',
       keyword: '',
       products: [],
+      activeSkuCommissionSpuId: null,
     };
 
     function $(id) {
@@ -271,7 +339,10 @@
                 <td><input class="price-input" type="number" min="0" step="1" data-role="employee-monthly-usage-limit" data-spu-id="${escapeHtml(item.spuId)}" value="${escapeHtml(item.employeeMonthlyUsageLimit || 0)}" placeholder="0 表示不限"></td>
                 <td class="small">${item.employeePrice > 0 ? `当前员工价 ${escapeHtml(item.employeePriceText)}` : '未配置员工价'}</td>
                 <td>
-                  <button type="button" data-role="save" data-spu-id="${escapeHtml(item.spuId)}">保存</button>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap">
+                    <button type="button" data-role="save" data-spu-id="${escapeHtml(item.spuId)}">保存</button>
+                    <button type="button" class="subtle" data-role="sku-commission" data-spu-id="${escapeHtml(item.spuId)}" data-title="${escapeHtml(item.title)}">SKU佣金配置</button>
+                  </div>
                 </td>
               </tr>
             `).join('')}
@@ -311,6 +382,61 @@
       await fetchProducts();
     }
 
+    function closeSkuCommission() {
+      $('skuCommissionModal').classList.remove('show');
+      state.activeSkuCommissionSpuId = null;
+    }
+
+    async function openSkuCommission(spuId, title) {
+      state.activeSkuCommissionSpuId = spuId;
+      $('skuCommissionTitle').textContent = 'SKU 佣金配置';
+      $('skuCommissionMeta').textContent = `${title || '商品'} / ${spuId}`;
+      $('skuCommissionList').innerHTML = '<div class="empty">正在加载 SKU 列表...</div>';
+      $('skuCommissionModal').classList.add('show');
+      try {
+        const json = await requestJson(`/api/admin/products/${encodeURIComponent(spuId)}/sku-commission`, { headers: headers() });
+        const list = json.data || [];
+        $('skuCommissionList').innerHTML = list.length ? list.map((sku) => `
+          <div class="sku-commission-row" data-sku-id="${escapeHtml(sku.skuId)}">
+            <div class="sku-id"><strong>SKU</strong><div>${escapeHtml(sku.skuId || '-')}</div></div>
+            <input type="number" min="0" step="0.01" data-field="supplierPrice" value="${sku.supplierPrice != null ? escapeHtml(sku.supplierPrice) : ''}" placeholder="供应商结算价(元)">
+            <input type="number" min="0" max="1" step="0.01" data-field="commissionRate" value="${sku.commissionRate != null ? escapeHtml(sku.commissionRate) : ''}" placeholder="佣金率 0~1">
+          </div>
+        `).join('') : '<div class="empty">该商品暂无 SKU</div>';
+      } catch (err) {
+        $('skuCommissionList').innerHTML = `<div class="empty">${escapeHtml(err.message)}</div>`;
+        showNotice(err.message, true);
+      }
+    }
+
+    async function saveSkuCommission() {
+      const spuId = state.activeSkuCommissionSpuId;
+      if (!spuId) return;
+      const rows = Array.from(document.querySelectorAll('#skuCommissionList .sku-commission-row'));
+      const commissionList = rows.map((row) => {
+        const supplierInput = row.querySelector('[data-field="supplierPrice"]');
+        const commissionInput = row.querySelector('[data-field="commissionRate"]');
+        const supplierRaw = supplierInput ? supplierInput.value.trim() : '';
+        const commissionRaw = commissionInput ? commissionInput.value.trim() : '';
+        return {
+          skuId: row.dataset.skuId,
+          supplierPrice: supplierRaw === '' ? null : Number(supplierRaw),
+          commissionRate: commissionRaw === '' ? null : Number(commissionRaw),
+        };
+      });
+      if (!commissionList.length) {
+        showNotice('没有可保存的 SKU', true);
+        return;
+      }
+      await requestJson(`/api/admin/products/${encodeURIComponent(spuId)}/sku-commission`, {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ commissionList }),
+      });
+      showNotice(`商品 ${spuId} 的 SKU 佣金配置已保存`);
+      closeSkuCommission();
+    }
+
     $('searchBtn').addEventListener('click', async () => {
       state.keyword = $('keyword').value.trim();
       try {
@@ -329,6 +455,15 @@
     });
 
     $('tableWrap').addEventListener('click', async (event) => {
+      const skuCommissionTarget = event.target.closest('[data-role="sku-commission"]');
+      if (skuCommissionTarget) {
+        try {
+          await openSkuCommission(skuCommissionTarget.dataset.spuId || '', skuCommissionTarget.dataset.title || '');
+        } catch (err) {
+          showNotice(err.message || '加载 SKU 佣金配置失败', true);
+        }
+        return;
+      }
       const target = event.target.closest('[data-role="save"]');
       if (!target) return;
       try {
@@ -346,6 +481,19 @@
       } catch (err) {
         showNotice(err.message || '搜索失败', true);
       }
+    });
+
+    $('closeSkuCommission').addEventListener('click', closeSkuCommission);
+    $('cancelSkuCommission').addEventListener('click', closeSkuCommission);
+    $('saveSkuCommission').addEventListener('click', async () => {
+      try {
+        await saveSkuCommission();
+      } catch (err) {
+        showNotice(err.message || '保存失败', true);
+      }
+    });
+    $('skuCommissionModal').addEventListener('click', (event) => {
+      if (event.target === $('skuCommissionModal')) closeSkuCommission();
     });
 
     readAuth();
