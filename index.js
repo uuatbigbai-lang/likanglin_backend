@@ -4902,6 +4902,9 @@ app.get('/api/products', async (req, res) => {
         'pictureSpuId',
         'couponTemplateTypes',
         'couponConfigVersion',
+        'minSalePrice',
+        'maxSalePrice',
+        'skuList',
       ],
     };
     if (isForAudit) findOptions.limit = 2;
