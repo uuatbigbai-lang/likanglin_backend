@@ -3120,6 +3120,15 @@ app.post('/api/coupon/admin/create', async (req, res) => {
 
     const template = await getActiveCouponTemplate(req.body?.templateType);
     if (!template) return res.send({ code: -1, message: '未知优惠券类型' });
+    // 渠道代理（同时是优惠券管理员）生成折扣券时，同样不得低于后台为其配置的最低折数。
+    const salesProfile = await SalesProfile.findOne({ where: { openid } });
+    const tierCheck = checkCouponTemplateAllowedForSales(template.templateType, salesProfile);
+    if (!tierCheck.allowed) {
+      return res.send({
+        code: -1,
+        message: `该渠道代理最低可发 ${tierCheck.minValue} 折优惠券，不能生成 ${tierCheck.discountValue} 折券`,
+      });
+    }
     let scopeSpuIds = Array.isArray(req.body?.scopeSpuIds)
       ? Array.from(new Set(req.body.scopeSpuIds.map((item) => String(item || '').trim()).filter(Boolean)))
       : [];
@@ -3203,7 +3212,16 @@ app.get('/api/coupon/admin/templates', async (req, res) => {
       },
       order: [['sort', 'DESC'], ['createdAt', 'ASC']],
     });
-    res.send({ code: 0, data: templates.map(formatCouponTemplate) });
+    // 渠道代理（同时是优惠券管理员）只展示不低于其最低折数的折扣档位，避免生成超出权限的券。
+    const salesProfile = await SalesProfile.findOne({ where: { openid } });
+    const minValue = getSalesMinCouponDiscountValue(salesProfile);
+    const visibleTemplates = minValue == null
+      ? templates
+      : templates.filter((item) => {
+          if (item.ruleType !== 'discount') return true;
+          return Number(item.value) >= minValue;
+        });
+    res.send({ code: 0, data: visibleTemplates.map(formatCouponTemplate) });
   } catch (err) {
     res.send({ code: -1, message: err.message });
   }
