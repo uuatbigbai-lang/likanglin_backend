@@ -301,7 +301,7 @@
               <th style="width:120px">订单数</th>
               <th style="width:120px">卖出货数</th>
               <th style="width:140px">销售额</th>
-              <th style="width:160px">可生成折扣档位</th>
+              <th style="width:160px">可生成券种</th>
               <th style="width:120px">绑定用户数</th>
               <th style="width:180px">注册时间</th>
               <th style="width:120px">操作</th>
@@ -469,13 +469,13 @@
     <div class="modal-card panel" role="dialog" aria-modal="true" aria-labelledby="couponTypesTitle">
       <div class="modal-head">
         <div>
-          <h3 id="couponTypesTitle" class="modal-title">可生成的折扣券档位</h3>
+          <h3 id="couponTypesTitle" class="modal-title">可生成的券种</h3>
           <div id="couponTypesMeta" class="small" style="margin-top:4px">-</div>
         </div>
         <button id="closeCouponTypesModal" class="subtle" type="button">关闭</button>
       </div>
       <div class="modal-body">
-        <p class="small">勾选该账号允许生成的折扣档位；一个都不勾 = 不限（所有折扣档位都可用）。</p>
+        <p class="small">勾选该账号允许生成的券种；一个都不勾 = 不限（所有券种都可用）。</p>
         <div class="row-actions" style="margin:12px 0">
           <button id="couponTypesAll" class="subtle" type="button">全选</button>
           <button id="couponTypesNone" class="subtle" type="button">清空（不限）</button>
@@ -499,27 +499,45 @@
       skuBreakdown: null,
       skuExportUrl: '',
       selectedCouponTypes: null,
+      couponTemplates: [],
     };
     const AUTH_STORAGE_KEY = 'admin-auth-v1';
     const $ = (id) => document.getElementById(id);
 
-    // 折扣券档位（与后端 DEFAULT_COUPON_TEMPLATES 保持一致）
-    const DISCOUNT_TYPES = [
-      { templateType: 'nine', title: '9折' },
-      { templateType: 'eight_half', title: '8.5折' },
-      { templateType: 'eight', title: '8折' },
-      { templateType: 'seven_half', title: '7.5折' },
-      { templateType: 'seven', title: '7折' },
-      { templateType: 'six_half', title: '6.5折' },
-      { templateType: 'six', title: '6折' },
-      { templateType: 'five_half', title: '5.5折' },
-      { templateType: 'five', title: '5折' },
+    // 券种兜底清单（与后端 DEFAULT_COUPON_TEMPLATES 保持一致，加载失败时使用）
+    const DEFAULT_COUPON_TYPES = [
+      { templateType: 'nine', title: '9折券' },
+      { templateType: 'eight_half', title: '8.5折券' },
+      { templateType: 'eight', title: '8折券' },
+      { templateType: 'seven_half', title: '7.5折券' },
+      { templateType: 'seven', title: '7折券' },
+      { templateType: 'six_half', title: '6.5折券' },
+      { templateType: 'six', title: '6折券' },
+      { templateType: 'five_half', title: '5.5折券' },
+      { templateType: 'five', title: '5折券' },
+      { templateType: 'buy2get1', title: '买二送一券' },
+      { templateType: 'employee_special', title: '员工特别优惠' },
+      { templateType: 'third_gen_16s_experience', title: '16S检测体验券' },
     ];
+
+    async function loadCouponTemplates() {
+      try {
+        const json = await requestJson('/api/admin/coupon-templates', { headers: headers() });
+        const templates = Array.isArray(json.data) ? json.data : [];
+        const list = templates.map((item) => ({
+          templateType: String(item.templateType || '').trim(),
+          title: String(item.title || item.templateType || '').trim(),
+        })).filter((item) => item.templateType);
+        state.couponTemplates = list.length ? list : DEFAULT_COUPON_TYPES;
+      } catch (err) {
+        state.couponTemplates = DEFAULT_COUPON_TYPES;
+      }
+    }
 
     function couponTypesLabel(types) {
       const list = Array.isArray(types) ? types : [];
       if (!list.length) return '不限';
-      const byType = new Map(DISCOUNT_TYPES.map((item) => [item.templateType, item.title]));
+      const byType = new Map(state.couponTemplates.map((item) => [item.templateType, item.title]));
       const labels = list.map((type) => byType.get(type) || type).filter(Boolean);
       return labels.length ? labels.join('、') : '不限';
     }
@@ -695,7 +713,7 @@
     }
 
     function renderCouponTypesList(checkedSet) {
-      $('couponTypesList').innerHTML = DISCOUNT_TYPES.map((item) => {
+      $('couponTypesList').innerHTML = state.couponTemplates.map((item) => {
         const checked = checkedSet.has(item.templateType);
         return `
           <label class="coupon-type-option ${checked ? 'is-checked' : ''}" data-type="${escapeHtml(item.templateType)}">
@@ -719,7 +737,7 @@
         salesName: String(salesName || '').trim(),
         types: Array.isArray(types) ? types.map((item) => String(item || '').trim()).filter(Boolean) : [],
       };
-      $('couponTypesTitle').textContent = '可生成的折扣券档位';
+      $('couponTypesTitle').textContent = '可生成的券种';
       $('couponTypesMeta').textContent = `${state.selectedCouponTypes.salesName || '该销售'} / ${normalizedOpenid}`;
       renderCouponTypesList(currentCouponTypesChecked());
       const modal = $('couponTypesModal');
@@ -734,7 +752,7 @@
     }
 
     function setCouponTypesAll(checked) {
-      const next = checked ? new Set(DISCOUNT_TYPES.map((item) => item.templateType)) : new Set();
+      const next = checked ? new Set(state.couponTemplates.map((item) => item.templateType)) : new Set();
       renderCouponTypesList(next);
     }
 
@@ -1021,6 +1039,7 @@
         const json = await requestJson('/api/admin/me', { headers: headers() });
         state.adminProfile = json.data || state.adminProfile;
         updateAuthUI();
+        await loadCouponTemplates();
         await Promise.all([loadSales(), loadBindings()]);
       } catch (err) {
         clearAuth();
