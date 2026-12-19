@@ -654,6 +654,12 @@ const SalesProfile = sequelize.define("SalesProfile", {
     defaultValue: null,
     comment: "渠道代理可发优惠券的最低折数（折扣券 value ≥ 此值），null 表示不限制",
   },
+  allowedCouponTemplateTypes: {
+    type: DataTypes.JSON,
+    allowNull: true,
+    defaultValue: null,
+    comment: "渠道代理可生成的折扣券档位白名单（templateType 数组），null/空 表示不限",
+  },
 });
 
 const UserSalesBinding = sequelize.define("UserSalesBinding", {
@@ -1303,6 +1309,12 @@ async function ensureOnlineSchema() {
     allowNull: true,
     defaultValue: null,
     comment: "渠道代理可发优惠券的最低折数（折扣券 value ≥ 此值），null 表示不限制",
+  });
+  await ensureColumn("SalesProfiles", "allowedCouponTemplateTypes", {
+    type: DataTypes.JSON,
+    allowNull: true,
+    defaultValue: null,
+    comment: "渠道代理可生成的折扣券档位白名单（templateType 数组），null/空 表示不限",
   });
   await ensureColumn("UserSalesBindingRecords", "bindingStatus", {
     type: DataTypes.STRING(16),

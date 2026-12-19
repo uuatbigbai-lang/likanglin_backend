@@ -349,12 +349,28 @@ const getSalesMinCouponDiscountValue = (salesProfile = null) => {
   return Number.isFinite(value) && value > 0 ? value : null;
 };
 
+// 渠道代理可生成的折扣券档位白名单（templateType 数组）；null/空 表示不限。
+const getSalesAllowedCouponTemplateTypes = (salesProfile = null) => {
+  const raw = salesProfile?.allowedCouponTemplateTypes;
+  const list = Array.isArray(raw)
+    ? Array.from(new Set(raw.map((item) => String(item || '').trim()).filter(Boolean)))
+    : [];
+  return list.length ? list : null;
+};
+
+// 白名单优先：若配了 allowedCouponTemplateTypes 则按精确档位判断；
+// 否则回退到旧的最低折数 minCouponDiscountValue（兼容历史数据）。
 const checkCouponTemplateAllowedForSales = (templateType = '', salesProfile = null) => {
+  const normalizedType = String(templateType || '').trim();
+  const discountValue = getDiscountValueByTemplateType(normalizedType);
+  if (discountValue == null) return { allowed: true, skipDiscountCheck: true };
+  const allowedTypes = getSalesAllowedCouponTemplateTypes(salesProfile);
+  if (allowedTypes != null) {
+    return { allowed: allowedTypes.includes(normalizedType), allowedTypes, discountValue, templateType: normalizedType };
+  }
   const minValue = getSalesMinCouponDiscountValue(salesProfile);
   if (minValue == null) return { allowed: true };
-  const discountValue = getDiscountValueByTemplateType(templateType);
-  if (discountValue == null) return { allowed: true, skipDiscountCheck: true };
-  return { allowed: discountValue >= minValue, minValue, discountValue };
+  return { allowed: discountValue >= minValue, minValue, discountValue, templateType: normalizedType };
 };
 
 const getCouponProductRelationMap = async (couponTemplateType, spuIds = []) => {
@@ -1105,6 +1121,7 @@ const formatSalesProfile = (profile, stats = {}) => {
     userNickName: data.userNickName || '',
     remark: data.remark || '',
     minCouponDiscountValue: getSalesMinCouponDiscountValue(data),
+    allowedCouponTemplateTypes: getSalesAllowedCouponTemplateTypes(data),
     orderCount: Number(stats.orderCount || 0),
     soldQuantity: Number(stats.soldQuantity || 0),
     totalSalesAmount: Number(stats.totalSalesAmount || 0),
@@ -3120,13 +3137,13 @@ app.post('/api/coupon/admin/create', async (req, res) => {
 
     const template = await getActiveCouponTemplate(req.body?.templateType);
     if (!template) return res.send({ code: -1, message: '未知优惠券类型' });
-    // 渠道代理（同时是优惠券管理员）生成折扣券时，同样不得低于后台为其配置的最低折数。
+    // 渠道代理（同时是优惠券管理员）生成折扣券时，只允许生成白名单内/最低折数以上的档位。
     const salesProfile = await SalesProfile.findOne({ where: { openid } });
     const tierCheck = checkCouponTemplateAllowedForSales(template.templateType, salesProfile);
     if (!tierCheck.allowed) {
       return res.send({
         code: -1,
-        message: `该渠道代理最低可发 ${tierCheck.minValue} 折优惠券，不能生成 ${tierCheck.discountValue} 折券`,
+        message: `该渠道代理未开通 ${tierCheck.discountValue} 折优惠券，不能生成`,
       });
     }
     let scopeSpuIds = Array.isArray(req.body?.scopeSpuIds)
@@ -3212,15 +3229,12 @@ app.get('/api/coupon/admin/templates', async (req, res) => {
       },
       order: [['sort', 'DESC'], ['createdAt', 'ASC']],
     });
-    // 渠道代理（同时是优惠券管理员）只展示不低于其最低折数的折扣档位，避免生成超出权限的券。
+    // 渠道代理（同时是优惠券管理员）只展示其白名单内/最低折数以上的折扣档位，避免生成超出权限的券。
     const salesProfile = await SalesProfile.findOne({ where: { openid } });
-    const minValue = getSalesMinCouponDiscountValue(salesProfile);
-    const visibleTemplates = minValue == null
-      ? templates
-      : templates.filter((item) => {
-          if (item.ruleType !== 'discount') return true;
-          return Number(item.value) >= minValue;
-        });
+    const visibleTemplates = templates.filter((item) => {
+      if (item.ruleType !== 'discount') return true;
+      return checkCouponTemplateAllowedForSales(item.templateType, salesProfile).allowed;
+    });
     res.send({ code: 0, data: visibleTemplates.map(formatCouponTemplate) });
   } catch (err) {
     res.send({ code: -1, message: err.message });
@@ -3364,7 +3378,7 @@ app.post('/api/coupon/share', async (req, res) => {
     if (!tierCheck.allowed) {
       return res.send({
         code: -1,
-        message: `该渠道代理最低可发 ${tierCheck.minValue} 折优惠券，不能转发 ${tierCheck.discountValue} 折券`,
+        message: `该渠道代理未开通 ${tierCheck.discountValue} 折优惠券，不能转发`,
       });
     }
     const targetTemplate = requestedTemplateType && requestedTemplateType !== coupon.templateType
@@ -4352,6 +4366,30 @@ app.post('/api/admin/sales/:openid/min-coupon-discount', adminAuth, async (req, 
   }
 });
 
+// 设置渠道代理可生成的折扣券档位白名单（按 templateType 打勾）；传空数组/空列表表示不限。
+app.post('/api/admin/sales/:openid/coupon-template-types', adminAuth, async (req, res) => {
+  try {
+    const openid = String(req.params.openid || '').trim();
+    const salesProfile = await SalesProfile.findOne({ where: { openid } });
+    if (!salesProfile) return res.send({ code: -1, message: '销售不存在' });
+
+    const raw = Array.isArray(req.body?.allowedCouponTemplateTypes) ? req.body.allowedCouponTemplateTypes : [];
+    const allowedCouponTemplateTypes = Array.from(new Set(
+      raw.map((item) => String(item || '').trim()).filter(Boolean),
+    ));
+    const invalid = allowedCouponTemplateTypes.filter((item) => !SCOPED_DISCOUNT_TEMPLATE_TYPES.includes(item));
+    if (invalid.length) {
+      return res.send({ code: -1, message: `无效的折扣档位：${invalid.join('、')}` });
+    }
+    await salesProfile.update({
+      allowedCouponTemplateTypes: allowedCouponTemplateTypes.length ? allowedCouponTemplateTypes : null,
+    });
+    res.send({ code: 0, data: formatSalesProfile(salesProfile) });
+  } catch (err) {
+    res.send({ code: -1, message: err.message });
+  }
+});
+
 app.get('/api/admin/latest-users', adminAuth, async (req, res) => {
   try {
     const users = await User.findAll({
@@ -4425,6 +4463,9 @@ app.post('/api/admin/sales', adminAuth, async (req, res) => {
       && String(req.body?.minCouponDiscountValue).trim() !== ''
       ? Number(req.body?.minCouponDiscountValue)
       : null;
+    const allowedCouponTemplateTypes = Array.isArray(req.body?.allowedCouponTemplateTypes)
+      ? Array.from(new Set(req.body.allowedCouponTemplateTypes.map((item) => String(item || '').trim()).filter(Boolean)))
+      : null;
     if (!openid) return res.send({ code: -1, message: '请填写 openid' });
 
     const user = await User.findOne({ where: { openid } });
@@ -4441,6 +4482,9 @@ app.post('/api/admin/sales', adminAuth, async (req, res) => {
       // 旧字段不再写入，用户备注统一保存到 Users.remarkName。
       remark,
       minCouponDiscountValue,
+      allowedCouponTemplateTypes: allowedCouponTemplateTypes && allowedCouponTemplateTypes.length
+        ? allowedCouponTemplateTypes
+        : null,
     });
     if (Object.prototype.hasOwnProperty.call(req.body || {}, 'remarkName')) {
       await user.update({ remarkName });

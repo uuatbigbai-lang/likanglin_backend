@@ -216,6 +216,32 @@
       font-size: 18px;
       line-height: 26px;
     }
+    .coupon-type-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+      gap: 10px;
+      margin-top: 12px;
+    }
+    .coupon-type-option {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 14px;
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+      cursor: pointer;
+      font-size: 14px;
+      user-select: none;
+    }
+    .coupon-type-option input {
+      width: 16px;
+      height: 16px;
+      cursor: pointer;
+    }
+    .coupon-type-option.is-checked {
+      border-color: #3075b8;
+      background: #f2f7fd;
+    }
     @media (max-width: 920px) {
       .topbar {
         flex-direction: column;
@@ -275,7 +301,7 @@
               <th style="width:120px">订单数</th>
               <th style="width:120px">卖出货数</th>
               <th style="width:140px">销售额</th>
-              <th style="width:120px">最低折数</th>
+              <th style="width:160px">可生成折扣档位</th>
               <th style="width:120px">绑定用户数</th>
               <th style="width:180px">注册时间</th>
               <th style="width:120px">操作</th>
@@ -439,6 +465,30 @@
     </div>
   </div>
 
+  <div id="couponTypesModal" class="modal" aria-hidden="true">
+    <div class="modal-card panel" role="dialog" aria-modal="true" aria-labelledby="couponTypesTitle">
+      <div class="modal-head">
+        <div>
+          <h3 id="couponTypesTitle" class="modal-title">可生成的折扣券档位</h3>
+          <div id="couponTypesMeta" class="small" style="margin-top:4px">-</div>
+        </div>
+        <button id="closeCouponTypesModal" class="subtle" type="button">关闭</button>
+      </div>
+      <div class="modal-body">
+        <p class="small">勾选该账号允许生成的折扣档位；一个都不勾 = 不限（所有折扣档位都可用）。</p>
+        <div class="row-actions" style="margin:12px 0">
+          <button id="couponTypesAll" class="subtle" type="button">全选</button>
+          <button id="couponTypesNone" class="subtle" type="button">清空（不限）</button>
+        </div>
+        <div id="couponTypesList" class="coupon-type-grid"></div>
+      </div>
+      <div class="modal-foot">
+        <button id="couponTypesCancel" class="subtle" type="button">取消</button>
+        <button id="couponTypesSave" type="button">保存</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     const state = {
       authToken: '',
@@ -448,9 +498,31 @@
       selectedBoundUser: null,
       skuBreakdown: null,
       skuExportUrl: '',
+      selectedCouponTypes: null,
     };
     const AUTH_STORAGE_KEY = 'admin-auth-v1';
     const $ = (id) => document.getElementById(id);
+
+    // 折扣券档位（与后端 DEFAULT_COUPON_TEMPLATES 保持一致）
+    const DISCOUNT_TYPES = [
+      { templateType: 'nine', title: '9折' },
+      { templateType: 'eight_half', title: '8.5折' },
+      { templateType: 'eight', title: '8折' },
+      { templateType: 'seven_half', title: '7.5折' },
+      { templateType: 'seven', title: '7折' },
+      { templateType: 'six_half', title: '6.5折' },
+      { templateType: 'six', title: '6折' },
+      { templateType: 'five_half', title: '5.5折' },
+      { templateType: 'five', title: '5折' },
+    ];
+
+    function couponTypesLabel(types) {
+      const list = Array.isArray(types) ? types : [];
+      if (!list.length) return '不限';
+      const byType = new Map(DISCOUNT_TYPES.map((item) => [item.templateType, item.title]));
+      const labels = list.map((type) => byType.get(type) || type).filter(Boolean);
+      return labels.length ? labels.join('、') : '不限';
+    }
 
     function headers() {
       const result = { 'Content-Type': 'application/json' };
@@ -622,27 +694,64 @@
       }
     }
 
-    async function editMinCouponDiscount(openid, currentValue) {
+    function renderCouponTypesList(checkedSet) {
+      $('couponTypesList').innerHTML = DISCOUNT_TYPES.map((item) => {
+        const checked = checkedSet.has(item.templateType);
+        return `
+          <label class="coupon-type-option ${checked ? 'is-checked' : ''}" data-type="${escapeHtml(item.templateType)}">
+            <input type="checkbox" value="${escapeHtml(item.templateType)}" ${checked ? 'checked' : ''}>
+            <span>${escapeHtml(item.title)}</span>
+          </label>
+        `;
+      }).join('');
+    }
+
+    function currentCouponTypesChecked() {
+      const selected = state.selectedCouponTypes || {};
+      return new Set(Array.isArray(selected.types) ? selected.types : []);
+    }
+
+    function openCouponTypesModal(openid, salesName, types) {
       const normalizedOpenid = String(openid || '').trim();
       if (!normalizedOpenid) return;
-      const raw = window.prompt('请输入最低优惠券折扣（例如 7 表示 7 折；留空表示不限）', currentValue || '');
-      if (raw === null) return;
-      const trimmed = raw.trim();
-      let value = null;
-      if (trimmed !== '') {
-        value = Number(trimmed);
-        if (!Number.isFinite(value) || value < 0 || value > 10) {
-          showNotice('最低折数需在 0~10 之间（如 7 表示 7 折）', true);
-          return;
-        }
-      }
+      state.selectedCouponTypes = {
+        openid: normalizedOpenid,
+        salesName: String(salesName || '').trim(),
+        types: Array.isArray(types) ? types.map((item) => String(item || '').trim()).filter(Boolean) : [],
+      };
+      $('couponTypesTitle').textContent = '可生成的折扣券档位';
+      $('couponTypesMeta').textContent = `${state.selectedCouponTypes.salesName || '该销售'} / ${normalizedOpenid}`;
+      renderCouponTypesList(currentCouponTypesChecked());
+      const modal = $('couponTypesModal');
+      modal.classList.add('show');
+      modal.setAttribute('aria-hidden', 'false');
+    }
+
+    function closeCouponTypesModal() {
+      $('couponTypesModal').classList.remove('show');
+      $('couponTypesModal').setAttribute('aria-hidden', 'true');
+      state.selectedCouponTypes = null;
+    }
+
+    function setCouponTypesAll(checked) {
+      const next = checked ? new Set(DISCOUNT_TYPES.map((item) => item.templateType)) : new Set();
+      renderCouponTypesList(next);
+    }
+
+    async function saveCouponTypes() {
+      const selected = state.selectedCouponTypes;
+      if (!selected?.openid) return;
+      const checked = Array.from($('couponTypesList').querySelectorAll('input[type="checkbox"]:checked'))
+        .map((input) => input.value)
+        .filter(Boolean);
       try {
-        await requestJson(`/api/admin/sales/${encodeURIComponent(normalizedOpenid)}/min-coupon-discount`, {
+        await requestJson(`/api/admin/sales/${encodeURIComponent(selected.openid)}/coupon-template-types`, {
           method: 'POST',
           headers: headers(),
-          body: JSON.stringify({ minCouponDiscountValue: value }),
+          body: JSON.stringify({ allowedCouponTemplateTypes: checked }),
         });
-        showNotice('最低折数已更新');
+        showNotice(checked.length ? `已保存可生成档位：${couponTypesLabel(checked)}` : '已设为不限（所有折扣档位都可用）');
+        closeCouponTypesModal();
         await loadSales();
       } catch (err) {
         showNotice(err.message, true);
@@ -824,10 +933,11 @@
               <button
                 class="link-button"
                 type="button"
-                data-action="edit-min-coupon-discount"
+                data-action="edit-coupon-template-types"
                 data-openid="${escapeHtml(item.openid || '')}"
-                data-value="${escapeHtml(item.minCouponDiscountValue != null ? item.minCouponDiscountValue : '')}"
-              >${item.minCouponDiscountValue != null ? `${escapeHtml(item.minCouponDiscountValue)}折` : '不限'}</button>
+                data-sales-name="${escapeHtml(item.salesName || item.userNickName || '未命名销售')}"
+                data-types="${escapeHtml(JSON.stringify(item.allowedCouponTemplateTypes || []))}"
+              >${couponTypesLabel(item.allowedCouponTemplateTypes)}</button>
             </td>
             <td>
               <button
@@ -951,9 +1061,11 @@
         await openSkuBreakdownPopup(skuTarget.dataset.openid, skuTarget.dataset.salesName);
         return;
       }
-      const minDiscountTarget = event.target.closest('[data-action="edit-min-coupon-discount"]');
-      if (minDiscountTarget) {
-        await editMinCouponDiscount(minDiscountTarget.dataset.openid, minDiscountTarget.dataset.value || '');
+      const couponTypesTarget = event.target.closest('[data-action="edit-coupon-template-types"]');
+      if (couponTypesTarget) {
+        let types = [];
+        try { types = JSON.parse(couponTypesTarget.dataset.types || '[]'); } catch (err) { types = []; }
+        openCouponTypesModal(couponTypesTarget.dataset.openid, couponTypesTarget.dataset.salesName, types);
         return;
       }
 
@@ -1011,6 +1123,17 @@
     $('skuBreakdownConfirmClose').addEventListener('click', closeSkuBreakdownModal);
     $('skuMonthFilter').addEventListener('change', renderSkuBreakdownForCurrentMonth);
     $('skuExportBtn').addEventListener('click', openSkuExport);
+    $('closeCouponTypesModal').addEventListener('click', closeCouponTypesModal);
+    $('couponTypesCancel').addEventListener('click', closeCouponTypesModal);
+    $('couponTypesSave').addEventListener('click', saveCouponTypes);
+    $('couponTypesAll').addEventListener('click', () => setCouponTypesAll(true));
+    $('couponTypesNone').addEventListener('click', () => setCouponTypesAll(false));
+    $('couponTypesList').addEventListener('change', () => {
+      $('couponTypesList').querySelectorAll('.coupon-type-option').forEach((label) => {
+        const input = label.querySelector('input[type="checkbox"]');
+        label.classList.toggle('is-checked', input.checked);
+      });
+    });
     $('boundUsersModal').addEventListener('click', (event) => {
       if (event.target === $('boundUsersModal')) {
         closeBoundUsersModal();
@@ -1022,8 +1145,12 @@
     $('skuBreakdownModal').addEventListener('click', (event) => {
       if (event.target === $('skuBreakdownModal')) closeSkuBreakdownModal();
     });
+    $('couponTypesModal').addEventListener('click', (event) => {
+      if (event.target === $('couponTypesModal')) closeCouponTypesModal();
+    });
     window.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape') return;
+      if ($('couponTypesModal').classList.contains('show')) return closeCouponTypesModal();
       if ($('skuBreakdownModal').classList.contains('show')) return closeSkuBreakdownModal();
       if ($('reassignBoundUserModal').classList.contains('show')) return closeReassignBoundUserModal();
       if ($('boundUsersModal').classList.contains('show')) closeBoundUsersModal();
