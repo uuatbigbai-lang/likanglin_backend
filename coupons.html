@@ -292,6 +292,10 @@
           <button id="saveCouponProductEligibility" type="button">保存配置</button>
         </div>
       </div>
+      <div style="display:flex;gap:10px;align-items:center;margin-bottom:12px">
+        <input id="couponProductFilter" placeholder="筛选商品（名称或 SPU ID）" style="max-width:300px">
+        <span id="couponProductFilterCount" class="small"></span>
+      </div>
       <div class="table-wrap">
         <table>
           <thead id="couponProductEligibilityHead"></thead>
@@ -318,6 +322,7 @@
       authToken: '',
       adminProfile: null,
       couponProductEligibility: { couponTypes: [], products: [] },
+      productFilter: '',
     };
     const $ = (id) => document.getElementById(id);
 
@@ -473,12 +478,22 @@
 
     function renderCouponProductEligibility() {
       const { couponTypes = [], products = [] } = state.couponProductEligibility;
+      const filter = String(state.productFilter || '').trim().toLowerCase();
+      const visibleProducts = filter
+        ? products.filter((product) => (
+          String(product.title || '').toLowerCase().includes(filter)
+          || String(product.spuId || '').toLowerCase().includes(filter)
+        ))
+        : products;
+      $('couponProductFilterCount').textContent = filter
+        ? `已筛选 ${visibleProducts.length} / 共 ${products.length} 个商品`
+        : `共 ${products.length} 个商品`;
       $('couponProductEligibilityHead').innerHTML = `<tr>
         <th>商品</th>
         <th>SPU ID</th>
         ${couponTypes.map((item) => `<th>${escapeHtml(item.title)}</th>`).join('')}
       </tr>`;
-      $('couponProductEligibilityBody').innerHTML = products.length ? products.map((product) => {
+      $('couponProductEligibilityBody').innerHTML = visibleProducts.length ? visibleProducts.map((product) => {
         const selectedTypes = new Set(product.couponTemplateTypes || []);
         return `<tr>
           <td><strong>${escapeHtml(product.title || '-')}</strong>${Number(product.status) !== 1 ? '<div class="small">已下架</div>' : ''}</td>
@@ -509,7 +524,7 @@
           </td>`;
           }).join('')}
         </tr>`;
-      }).join('') : '<tr><td colspan="10" class="empty">暂无商品</td></tr>';
+      }).join('') : `<tr><td colspan="10" class="empty">${filter ? '无匹配商品' : '暂无商品'}</td></tr>`;
     }
 
     async function loadCouponProductEligibility() {
@@ -638,6 +653,11 @@
       } catch (err) {
         showNotice(err.message, true);
       }
+    });
+
+    $('couponProductFilter').addEventListener('input', () => {
+      state.productFilter = $('couponProductFilter').value;
+      renderCouponProductEligibility();
     });
 
     $('couponProductEligibilityBody').addEventListener('change', (event) => {
