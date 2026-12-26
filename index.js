@@ -1521,6 +1521,7 @@ const getBoundInviteSceneForUser = async (userOpenid) => {
   const openid = String(userOpenid || '').trim();
   if (!openid || openid === 'local_dev_user') return '';
   const binding = await UserInviteSceneBinding.findOne({ where: { userOpenid: openid } });
+  if (String(binding?.bindingStatus || 'bound') === 'unbound') return '';
   return String(binding?.scene || '').trim();
 };
 
@@ -1538,13 +1539,19 @@ const bindInviteSceneForUser = async ({ userOpenid, scene, allowRebind = false }
   if (!inviteScene) return { bound: false, reason: 'invalid-scene' };
 
   const existing = await UserInviteSceneBinding.findOne({ where: { userOpenid: normalizedUserOpenid } });
-  if (!allowRebind && existing && String(existing.scene || '').trim()) {
+  if (!allowRebind && existing && String(existing.bindingStatus || 'bound') === 'bound' && String(existing.scene || '').trim()) {
     const alreadySame = String(existing.scene || '').trim() === normalizedScene;
     return { bound: false, reason: alreadySame ? 'already-bound-same' : 'already-bound', scene: existing.scene };
   }
 
   const now = new Date();
-  await UserInviteSceneBinding.upsert({ userOpenid: normalizedUserOpenid, scene: normalizedScene, boundAt: now });
+  await UserInviteSceneBinding.upsert({
+    userOpenid: normalizedUserOpenid,
+    scene: normalizedScene,
+    bindingStatus: 'bound',
+    unboundAt: null,
+    boundAt: now,
+  });
   return { bound: true, scene: normalizedScene, boundAt: now };
 };
 
@@ -3848,6 +3855,7 @@ app.get('/api/admin/coupon-admins', adminAuth, async (req, res) => {
 const buildInviteSceneStats = (orders = [], bindings = []) => {
   const stats = new Map();
   bindings.forEach((binding) => {
+    if (String(binding.bindingStatus || 'bound') === 'unbound') return;
     const scene = String(binding.scene || '').trim();
     if (!scene) return;
     const current = stats.get(scene) || {
@@ -3919,6 +3927,8 @@ const buildBoundUsersForInviteScene = async (scene) => {
       phoneNumber: String(user.phoneNumber || '').trim(),
       customerRemarkName: String(user.remarkName || '').trim(),
       boundAt: binding.boundAt || null,
+      bindingStatus: String(binding.bindingStatus || 'bound').trim(),
+      unboundAt: binding.unboundAt || null,
       salesOpenid: String(salesBinding.salesOpenid || '').trim(),
       salesName: String(salesBinding.salesNameSnapshot || '').trim(),
     };
@@ -3941,7 +3951,7 @@ app.get('/api/admin/invite-scenes', adminAuth, async (req, res) => {
   try {
     const [items, bindings, orders] = await Promise.all([
       InviteScene.findAll({ order: [['createdAt', 'DESC']] }),
-      UserInviteSceneBinding.findAll({ attributes: ['scene'] }),
+      UserInviteSceneBinding.findAll({ attributes: ['scene', 'bindingStatus'] }),
       Order.findAll({
         attributes: ['inviteScene', 'paymentAmount', 'totalAmount', 'goodsList'],
         where: {
@@ -4002,6 +4012,34 @@ app.get('/api/admin/invite-scenes/:scene/bound-users', adminAuth, async (req, re
     const item = await InviteScene.findOne({ where: { scene } });
     if (!item) return res.send({ code: -1, message: '推广二维码不存在' });
     res.send({ code: 0, data: await buildBoundUsersForInviteScene(scene) });
+  } catch (err) {
+    res.send({ code: -1, message: err.message });
+  }
+});
+
+// 解绑推广二维码归属：不删除绑定记录，仅标记为已解绑，并清除该用户已产生订单的 scene 归属。
+app.post('/api/admin/invite-scenes/:scene/bound-users/:userOpenid/unbind', adminAuth, async (req, res) => {
+  try {
+    const scene = String(req.params.scene || '').trim();
+    const userOpenid = String(req.params.userOpenid || '').trim();
+    if (!scene || !userOpenid) return res.send({ code: -1, message: '缺少 scene 或用户 openid' });
+
+    const binding = await UserInviteSceneBinding.findOne({ where: { userOpenid, scene } });
+    if (!binding) return res.send({ code: -1, message: '该用户未绑定到此推广二维码' });
+    if (String(binding.bindingStatus || 'bound') === 'unbound') {
+      return res.send({ code: -1, message: '该用户已解绑' });
+    }
+
+    const now = new Date();
+    const [clearedOrderCount] = await UserInviteSceneBinding.sequelize.transaction(async (transaction) => {
+      await binding.update({ bindingStatus: 'unbound', unboundAt: now }, { transaction });
+      return Order.update({ inviteScene: null }, {
+        where: { openid: userOpenid, inviteScene: scene },
+        transaction,
+      });
+    });
+
+    res.send({ code: 0, data: { userOpenid, scene, clearedOrderCount } });
   } catch (err) {
     res.send({ code: -1, message: err.message });
   }

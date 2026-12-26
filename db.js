@@ -813,6 +813,17 @@ const UserInviteSceneBinding = sequelize.define("UserInviteSceneBinding", {
     defaultValue: DataTypes.NOW,
     comment: "最近绑定时间",
   },
+  bindingStatus: {
+    type: DataTypes.STRING(16),
+    allowNull: false,
+    defaultValue: "bound",
+    comment: "绑定状态 bound/unbound",
+  },
+  unboundAt: {
+    type: DataTypes.DATE,
+    allowNull: true,
+    comment: "解绑时间",
+  },
 });
 
 const CouponTemplate = sequelize.define("CouponTemplate", {
@@ -1446,6 +1457,17 @@ async function ensureOnlineSchema() {
     type: DataTypes.STRING(32),
     allowNull: true,
     comment: "下单时归属的推广二维码 scene",
+  });
+  await ensureColumn("UserInviteSceneBindings", "bindingStatus", {
+    type: DataTypes.STRING(16),
+    allowNull: false,
+    defaultValue: "bound",
+    comment: "绑定状态 bound/unbound",
+  });
+  await ensureColumn("UserInviteSceneBindings", "unboundAt", {
+    type: DataTypes.DATE,
+    allowNull: true,
+    comment: "解绑时间",
   });
   await ensureColumn("Orders", "isOnlyPayment", {
     type: DataTypes.BOOLEAN,
