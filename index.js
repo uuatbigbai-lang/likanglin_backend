@@ -3733,7 +3733,7 @@ app.get('/api/admin/products', adminAuth, async (req, res) => {
     const products = await Product.findAll({
       where,
       order: [['sort', 'DESC'], ['createdAt', 'DESC']],
-      attributes: ['spuId', 'title', 'brief', 'price', 'minSalePrice', 'employeePrice', 'employeeMonthlyUsageLimit'],
+      attributes: ['spuId', 'title', 'brief', 'price', 'minSalePrice', 'employeePrice', 'employeeMonthlyUsageLimit', 'status'],
     });
     const data = products.map((product) => {
       const item = typeof product.toJSON === 'function' ? product.toJSON() : product;
@@ -3775,6 +3775,23 @@ app.post('/api/admin/products/:spuId', adminAuth, async (req, res) => {
     if (!Number.isInteger(employeeMonthlyUsageLimit) || employeeMonthlyUsageLimit < 0 || employeeMonthlyUsageLimit > 999) return res.send({ code: -1, message: '月最大使用次数需为 0-999 的整数' });
     await product.update({ employeePrice, employeeMonthlyUsageLimit });
     res.send({ code: 0, data: { spuId, employeePrice, employeeMonthlyUsageLimit } });
+  } catch (err) {
+    res.send({ code: -1, message: err.message });
+  }
+});
+
+// 上架/下架商品：数据保留，仅切换 status（1上架 / 0下架）与 isPutOnSale，下架后用户端商品列表不再显示。
+app.post('/api/admin/products/:spuId/status', adminAuth, async (req, res) => {
+  try {
+    const spuId = String(req.params.spuId || '').trim();
+    const product = await Product.findOne({ where: { spuId } });
+    if (!product) return res.send({ code: -1, message: '商品不存在' });
+    const status = Number(req.body?.status);
+    if (status !== 0 && status !== 1) {
+      return res.send({ code: -1, message: 'status 需为 1（上架）或 0（下架）' });
+    }
+    await product.update({ status, isPutOnSale: status });
+    res.send({ code: 0, data: { spuId, status } });
   } catch (err) {
     res.send({ code: -1, message: err.message });
   }

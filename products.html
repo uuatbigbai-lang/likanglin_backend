@@ -68,6 +68,21 @@
       background: #e7eef8;
       color: #17314d;
     }
+    button.danger {
+      background: #fdecea;
+      color: #b42318;
+    }
+    .off-sale-tag {
+      display: inline-block;
+      margin-left: 8px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #fdecea;
+      color: #b42318;
+      font-size: 12px;
+      font-weight: 700;
+      vertical-align: middle;
+    }
     table {
       width: 100%;
       border-collapse: collapse;
@@ -203,6 +218,20 @@
     </div>
   </div>
 
+  <div id="statusConfirmModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="statusConfirmTitle">
+    <div class="modal-card" style="width:min(440px,100%)">
+      <div class="modal-head">
+        <h2 id="statusConfirmTitle">确认操作</h2>
+        <button id="closeStatusConfirm" class="subtle" type="button">关闭</button>
+      </div>
+      <div id="statusConfirmMessage" class="small"></div>
+      <div class="modal-actions">
+        <button id="cancelStatusConfirm" class="subtle" type="button">取消</button>
+        <button id="okStatusConfirm" type="button">确认</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     const AUTH_STORAGE_KEY = 'admin-auth-v1';
     const state = {
@@ -319,10 +348,12 @@
             </tr>
           </thead>
           <tbody>
-            ${state.products.map((item) => `
+            ${state.products.map((item) => {
+              const isOnSale = Number(item.status) !== 0;
+              return `
               <tr>
                 <td>
-                  <strong>${escapeHtml(item.title)}</strong>
+                  <strong>${escapeHtml(item.title)}</strong>${isOnSale ? '' : '<span class="off-sale-tag">已下架</span>'}
                   <div class="small">${escapeHtml(item.brief || '')}</div>
                 </td>
                 <td>${escapeHtml(item.spuId)}</td>
@@ -342,10 +373,12 @@
                   <div style="display:flex;gap:8px;flex-wrap:wrap">
                     <button type="button" data-role="save" data-spu-id="${escapeHtml(item.spuId)}">保存</button>
                     <button type="button" class="subtle" data-role="sku-commission" data-spu-id="${escapeHtml(item.spuId)}" data-title="${escapeHtml(item.title)}">SKU佣金配置</button>
+                    <button type="button" class="${isOnSale ? 'danger' : 'subtle'}" data-role="toggle-status" data-spu-id="${escapeHtml(item.spuId)}" data-status="${isOnSale ? 0 : 1}" data-title="${escapeHtml(item.title)}">${isOnSale ? '下架' : '撤销下架'}</button>
                   </div>
                 </td>
               </tr>
-            `).join('')}
+            `;
+            }).join('')}
           </tbody>
         </table>
       `;
@@ -379,6 +412,35 @@
         body: JSON.stringify({ employeePrice, employeeMonthlyUsageLimit }),
       });
       showNotice(`商品 ${spuId} 的员工价已更新`);
+      await fetchProducts();
+    }
+
+    let pendingStatusAction = null;
+
+    function closeStatusConfirm() {
+      $('statusConfirmModal').classList.remove('show');
+      pendingStatusAction = null;
+    }
+
+    function openStatusConfirm(spuId, title, targetStatus) {
+      pendingStatusAction = { spuId, targetStatus };
+      $('statusConfirmTitle').textContent = targetStatus === 0 ? '下架商品' : '撤销下架';
+      $('statusConfirmMessage').textContent = targetStatus === 0
+        ? `确定下架「${title}」吗？下架后该商品将从用户端商品列表隐藏，商品数据仍保留。`
+        : `确定撤销「${title}」的下架操作，重新上架该商品吗？`;
+      $('statusConfirmModal').classList.add('show');
+    }
+
+    async function saveProductStatus() {
+      if (!pendingStatusAction) return;
+      const { spuId, targetStatus } = pendingStatusAction;
+      await requestJson(`/api/admin/products/${encodeURIComponent(spuId)}/status`, {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ status: targetStatus }),
+      });
+      showNotice(targetStatus === 0 ? `商品 ${spuId} 已下架` : `商品 ${spuId} 已重新上架`);
+      closeStatusConfirm();
       await fetchProducts();
     }
 
@@ -464,6 +526,15 @@
         }
         return;
       }
+      const toggleStatusTarget = event.target.closest('[data-role="toggle-status"]');
+      if (toggleStatusTarget) {
+        openStatusConfirm(
+          toggleStatusTarget.dataset.spuId || '',
+          toggleStatusTarget.dataset.title || '',
+          Number(toggleStatusTarget.dataset.status)
+        );
+        return;
+      }
       const target = event.target.closest('[data-role="save"]');
       if (!target) return;
       try {
@@ -494,6 +565,19 @@
     });
     $('skuCommissionModal').addEventListener('click', (event) => {
       if (event.target === $('skuCommissionModal')) closeSkuCommission();
+    });
+
+    $('closeStatusConfirm').addEventListener('click', closeStatusConfirm);
+    $('cancelStatusConfirm').addEventListener('click', closeStatusConfirm);
+    $('okStatusConfirm').addEventListener('click', async () => {
+      try {
+        await saveProductStatus();
+      } catch (err) {
+        showNotice(err.message || '操作失败', true);
+      }
+    });
+    $('statusConfirmModal').addEventListener('click', (event) => {
+      if (event.target === $('statusConfirmModal')) closeStatusConfirm();
     });
 
     readAuth();
